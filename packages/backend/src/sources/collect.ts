@@ -6,17 +6,19 @@ import { PresentationMismatch } from "../content/presentation.ts";
 import { HttpStatusError } from "../lib/http-fetch.ts";
 import { identityKeyForUrl } from "../lib/url.ts";
 import { sha256 } from "../lib/ids.ts";
-import { enqueue, QUEUES, shutdownSignal } from "../jobs/queue.ts";
+import { enqueue, QUEUES } from "../jobs/queue.ts";
+import { shutdownSignal } from "../lib/shutdown.ts";
 import { runOwner } from "../jobs/runs.ts";
 import { queueProcessing } from "../jobs/content.ts";
+import { JINA_URL_PATTERN } from "../providers/jina.ts";
 import { BudgetExceededError, completeReceipt } from "../providers/receipts.ts";
 import { socialdataServerError } from "../providers/socialdata.ts";
 import { fetchRss } from "./rss.ts";
-import { fetchDetail, fetchWebList, isCallToActionTitle, needsTitle, type DetailNeed } from "./web-list.ts";
+import { fetchDetail, isCallToActionTitle, needsTitle, readWebList, type DetailNeed } from "./web-list.ts";
 import { unsupportedConfig } from "./config-keys.ts";
 import { admitListing, filterPublicationWindow } from "./filters.ts";
-import { fetchJsonList } from "./json-list.ts";
-import { fetchXSearch, planXShards, readXSearch, shardHandle, shardQuery, selfThreadHandle, SHARDABLE_SQL, tweetToCandidate, type XBacklog } from "./x.ts";
+import { readJsonList } from "./json-list.ts";
+import { fetchXSearch, planXShards, readXSearch, shardHandle, shardQuery, selfThreadHandle, SHARDABLE_SQL, tweetToCandidate, xIdAt, type XBacklog } from "./x.ts";
 import { xHandle } from "./account.ts";
 import { FetchError, type Candidate, type SourceRow } from "./types.ts";
 import { readsWhole, usePace } from "./uses.ts";
@@ -289,7 +291,7 @@ async function store(sourceId: string, kind: string, candidates: CollectionCandi
     if (res.created) created += 1;
     if (res.revised) revised += 1;
     // Extraction first when the source wants full text and none came with the listing, else analysis.
-    if (res.created || res.revised || res.processingNeeded) await queueProcessing(res.articleId);
+    if (res.processingNeeded) await queueProcessing(res.articleId);
   }
   return { created, revised };
 }
@@ -367,19 +369,21 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; x
     let detail: Record<string, unknown> | null = null;
     const d = source.config.detail;
     const rules = detailRulesOf(source);
-    if (source.kind === "rss") {
+    const vKey = source.kind === "rss" ? "rss" : "listing";
+    if (source.kind === "rss" || source.kind === "web_list" || source.kind === "json_list") {
       // Changed detail rules require the listing again even when its bytes did not change.
       const expiredDates = Object.values(source.cursor?.detailDatedOut ?? {}).some(read => !currentDateRead(read as DatedOut[string]));
-      const rss = await fetchRss(source, { force: opts.force || expiredDates || !!rules && source.cursor?.detailRules !== rules });
-      candidates = rss.candidates;
+      const force = Boolean(opts.force || expiredDates || !!rules && source.cursor?.detailRules !== rules);
+      const read = source.kind === "rss" ? await fetchRss(source, { force })
+        : source.kind === "web_list" ? await readWebList(source, { force })
+        : await readJsonList(source, { force });
+      candidates = read.candidates;
       // The first import keeps only part of the listing: the next run reads all of it once before
       // accepting 304s, for the recent entries the import left out. Persist validators only after store succeeds.
-      if (!firstImport) nextCursor.rss = rss.validator;
-      else delete nextCursor.rss;
-      if (rss.notModified) detail = { notModified: true, httpStatus: 304 };
+      if (!firstImport && read.validator) nextCursor[vKey] = read.validator;
+      else delete nextCursor[vKey];
+      if (read.notModified) detail = { notModified: true, httpStatus: 304 };
     }
-    else if (source.kind === "web_list") candidates = await fetchWebList(source);
-    else if (source.kind === "json_list") candidates = await fetchJsonList(source);
     else {
       const x = await fetchXSearch(source, opts.xSince);
       candidates = x.candidates;
@@ -417,7 +421,7 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; x
       nextCursor.detailRules = rules;
       if (reads.after) nextCursor.detailAfter = reads.after;
       // A validator covers the whole listing: accept 304 only after its detail work is complete.
-      if (source.kind === "rss" && reads.pending > 0) delete nextCursor.rss;
+      if (source.kind !== "x_search" && reads.pending > 0) delete nextCursor[vKey];
     } else { delete nextCursor.detailRules; delete nextCursor.detailAfter; }
 
     // Detail pages can establish a date the listing did not have, including an old archive date: such an
@@ -426,7 +430,7 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; x
     candidates = candidates.filter((c) => {
       if (admits(c)) return true;
       // A future entry can become admissible without changing the feed's bytes or validator.
-      if (source.kind === "rss" && c.publishedAt && c.publishedAt.getTime() > Date.now() + FUTURE_TOLERANCE_MS) delete nextCursor.rss;
+      if (source.kind !== "x_search" && c.publishedAt && c.publishedAt.getTime() > Date.now() + FUTURE_TOLERANCE_MS) delete nextCursor[vKey];
       const listed = reads.listed.get(c.identityKey!);
       if (listed !== undefined) datedOut[c.identityKey!] = listed;
       return false;
@@ -460,9 +464,6 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; x
     return { sourceId, status: "failed", found, created, revised, error: message };
   }
 }
-
-/** X ids begin with their millisecond timestamp (since 2010-11-04): the smallest id of a post made at `ms`. */
-const xIdAt = (ms: number) => (BigInt(Math.max(0, ms - 1288834974657)) << 22n);
 
 /**
  * Where an account's posts are known to be read up to. A quiet account's newest post can be months
@@ -590,7 +591,7 @@ export async function scheduleDueSources(): Promise<{ enqueued: number; shards: 
   const rows = await sql<{ id: string }[]>`
     SELECT id FROM sources
     WHERE enabled AND kind IN ('rss', 'web_list', 'json_list', 'x_search') AND (next_fetch_at IS NULL OR next_fetch_at <= now()) AND NOT (${sharded()})
-    ORDER BY next_fetch_at NULLS FIRST LIMIT 40`;
+    ORDER BY next_fetch_at NULLS FIRST LIMIT 80`;
   let enqueued = 0;
   for (const r of rows) {
     if (await enqueue(QUEUES.fetchSource, { sourceId: r.id }, { singletonKey: r.id })) enqueued += 1;
@@ -605,31 +606,32 @@ const X_SHARD_MINUTES: Record<string, number> = { editorial: 30, hot_signal: 60 
 const shardMinutes = (mode: string, uses: readonly string[]) => X_SHARD_MINUTES[mode] ?? (Number.isFinite(usePace(uses)) ? usePace(uses) : 60);
 
 /** Listings read through Jina, paid per read. */
-const paidListing = sql`coalesce(config->>'url', '') LIKE 'https://r.jina.ai/%'`;
+const paidListing = sql`coalesce(config->>'url', '') LIKE ${JINA_URL_PATTERN}`;
 /** They are not looked at more than hourly: busy ones would outrun Jina's daily budget. */
-const PAID_LISTING_FLOOR = 60;
+export const PAID_LISTING_FLOOR = 60;
 
 /**
  * Daily: adapt each source's interval to its recent output (active 15 min … quiet 120 min).
  * hot_signal sources are allowed to be slower; the source's other uses may ask for it sooner.
  */
 export async function adaptIntervals(): Promise<{ updated: number }> {
-  const rows = await sql<Array<Pick<SourceRow, "id" | "participation_mode" | "uses" | "kind" | "config" | "cursor"> & { paid_listing: boolean; per_day: number }>>`
-    SELECT s.id, s.participation_mode, s.uses, s.kind, s.config, s.cursor, ${paidListing} AS paid_listing,
+  const rows = await sql<Array<Pick<SourceRow, "id" | "tier" | "participation_mode" | "uses" | "kind" | "config" | "cursor"> & { paid_listing: boolean; per_day: number }>>`
+    SELECT s.id, s.tier, s.participation_mode, s.uses, s.kind, s.config, s.cursor, ${paidListing} AS paid_listing,
       (SELECT count(*) FROM articles a WHERE a.source_id = s.id AND a.discovered_at > now() - interval '7 days' AND NOT a.backfill) / 7.0 AS per_day
     FROM sources s WHERE s.enabled AND s.kind IN ('rss', 'web_list', 'json_list', 'x_search')`;
   let updated = 0;
   for (const r of rows) {
     const perDay = Number(r.per_day);
-    // Editorial sites and feeds are looked at hourly at least (they cost nothing);
-    // editorial X and listings read through Jina stop at two hours (paid per call, within their budgets);
-    // hot signals may wait longer.
-    const max = r.participation_mode === "hot_signal" ? 180 : r.kind === "x_search" || r.paid_listing ? 120 : 60;
-    const min = r.paid_listing ? PAID_LISTING_FLOOR : 15;
+    // Free first-party (T1) editorial HTTP feeds/listings are polled every 10 minutes so official announcements
+    // surface promptly (conditional HTTP 304 keeps unchanged checks lightweight). Other free editorial sites check
+    // at least hourly; editorial X and paid Jina listings stop at two hours (hourly floor for Jina); hot signals wait up to 3h.
+    const firstPartyFast = r.tier === "T1" && r.participation_mode === "editorial" && r.kind !== "x_search" && !r.paid_listing;
+    const max = firstPartyFast ? 10 : r.participation_mode === "hot_signal" ? 180 : r.kind === "x_search" || r.paid_listing ? 120 : 60;
+    const min = r.paid_listing ? PAID_LISTING_FLOOR : firstPartyFast ? 10 : 15;
     // X accounts read by shard follow the shard's pace, whatever their own volume.
     const own = shardHandle(r) ? shardMinutes(r.participation_mode, r.uses) : perDay <= 0.15 ? max : Math.round(Math.min(max, Math.max(min, (24 * 60) / (perDay * 3))));
     // Another use may want the source sooner, never later, and a paid listing still waits its hour.
-    const target = Math.max(min, Math.min(own, usePace(r.uses)));
+    const target = Math.max(r.paid_listing ? PAID_LISTING_FLOOR : 1, Math.min(own, usePace(r.uses)));
     const res = await sql`UPDATE sources SET interval_minutes = ${target} WHERE id = ${r.id} AND interval_minutes <> ${target}`;
     updated += res.count;
   }

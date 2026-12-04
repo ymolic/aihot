@@ -45,10 +45,11 @@ const provider = await stub((_hit, req) => {
     }) };
   }
   const user = body.messages?.find((m) => m.role === "user")?.content ?? "";
-  const post = user.startsWith("【帖子】");
-  const candidates = user.split("【候选 C").slice(1);
+  const sections = user.split("\n\n");
+  const post = sections.find(section => section.startsWith("【帖子】"));
+  const candidates = sections.filter(section => section.startsWith("【候选 C"));
   if (post) [postJudgements, shown] = [postJudgements + 1, candidates];
-  const no = post && user.split("\n\n")[0]!.includes("NOPE");
+  const no = post?.includes("NOPE");
   const decisions = candidates.map((candidate, i) => ({
     id: `C${i + 1}`, relation: i === 0 && !no && !candidate.includes("OTHER") ? "SAME_OCCURRENCE" : "UNRELATED", confidence: 0.95, note: "",
   }));
@@ -100,7 +101,7 @@ test("a discussion post that came before any report is grouped again when a repo
   const { articleId: postId } = await upsertMaterial({ sourceId: SIGNAL, url: `https://example.com/sig-${T}-post`, title: `AMD to acquire ${TOPIC}`, via: "fetch", publishedAt: new Date(Date.now() - 60_000) });
   await queueProcessing(postId);
   const queued = await job(postId);
-  assert.deepEqual([queued?.name, queued?.priority, queued?.data.signalOnly], ["events.group", -1, true], "straight to grouping, behind reports");
+  assert.deepEqual([queued?.name, queued?.priority, queued?.data.signalOnly], ["events.group-signal", -1, true], "straight to signal grouping queue");
 
   assert.deepEqual(await settleNonEditorial(postId), { group: true });
   assert.equal((await groupArticle(postId, { signalOnly: true })).verdict, "signal-unmatched");
@@ -111,7 +112,7 @@ test("a discussion post that came before any report is grouped again when a repo
   const founded = await groupArticle(reportId);
   assert.equal(founded.verdict, "new-story");
   assert.equal(founded.rematched, 1);
-  assert.deepEqual([(await job(postId))?.name, (await job(postId))?.data.signalOnly], ["events.group", true]);
+  assert.deepEqual([(await job(postId))?.name, (await job(postId))?.data.signalOnly], ["events.group-signal", true]);
 
   // The worker takes the job; here the test decides it.
   const again = await groupArticle(postId, { signalOnly: true });

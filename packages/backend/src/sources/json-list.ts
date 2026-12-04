@@ -1,8 +1,9 @@
 // JSON sources: plain JSON APIs, JSON embedded in HTML (script tags, window variables).
+import { load } from "cheerio";
 import { credential } from "../config.ts";
 import { languageHeaders, requireOk } from "../lib/http-fetch.ts";
 import { JINA_PREFIX, jinaRead } from "../providers/jina.ts";
-import { fetchListing } from "./listing-fetch.ts";
+import { fetchConditionalListing, fetchListing, type ListingRead, type ListingValidator } from "./listing-fetch.ts";
 import { collapseWhitespace, stripTags } from "../lib/text.ts";
 import { readPublicationDate, type PublicationDate } from "./dates.ts";
 import { FetchError, type Candidate, type SourceRow } from "./types.ts";
@@ -105,10 +106,14 @@ function embeddedJson(html: string, source: SourceRow): unknown {
     if (end > 0) return JSON.parse(html.slice(start, end));
     throw new FetchError(`window.${name} not terminated`);
   }
-  // html_json_key: scan JSON script blocks (e.g. __NEXT_DATA__) for the key.
+  // html_json_key: a JSON array can be named by its script's ID or by a key in the payload.
   const key = String(source.config.jsonKey);
   for (const m of html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)) {
     const body = m[1]!.trim();
+    if (body.startsWith("[")) {
+      const script = load(m[0])("script[type='application/json']");
+      if (script.attr("id") === key) return { [key]: JSON.parse(body) };
+    }
     // Flight payloads carry the key escaped inside a string (\"items\").
     if (!body.includes(`"${key}"`) && !body.includes(`\\"${key}\\"`)) continue;
     const candidates = [body, body.replace(/^[^{[]*/, "").replace(/;?\s*$/, "")];
@@ -178,7 +183,7 @@ function notAnArray(data: unknown, items: unknown, path: string | undefined): st
   return `items path ${path ?? "(root)"} did not resolve to an array: found ${found}${reason ? `; upstream said: ${reason}` : ""}`;
 }
 
-export async function fetchJsonList(source: SourceRow): Promise<Candidate[]> {
+export async function readJsonList(source: SourceRow, opts: { force?: boolean } = {}): Promise<ListingRead> {
   const c = source.config;
   const url = String(c.url ?? "");
   const headers: Record<string, string> = { accept: "application/json, text/html;q=0.9", ...languageHeaders(c.acceptLanguage), ...(c.headers ?? {}) };
@@ -187,16 +192,32 @@ export async function fetchJsonList(source: SourceRow): Promise<Candidate[]> {
     if (token) headers.authorization = `Bearer ${token}`;
   }
   const embedded = c.mode === "html_json_key" || c.mode === "html_window_var";
+  const method = String(c.method ?? "GET").toUpperCase();
+  let text: string;
+  let validator: ListingValidator | null = null;
   // A page that blocks our addresses can be read through Jina's rendered HTML, which keeps its scripts.
-  const text = embedded && url.startsWith(JINA_PREFIX)
-    ? (await jinaRead(url.slice(JINA_PREFIX.length), { purpose: "source_listing", subject: `source:${source.id}`, format: "html", perRead: true })).markdown
-    : requireOk(await fetchListing(url, {
+  if (embedded && url.startsWith(JINA_PREFIX)) {
+    text = (await jinaRead(url.slice(JINA_PREFIX.length), { purpose: "source_listing", subject: `source:${source.id}`, format: "html", removeSelector: "style,svg", perRead: true })).markdown;
+  } else if (!url.startsWith(JINA_PREFIX) && method === "GET" && !c.bodyJson) {
+    const cond = await fetchConditionalListing(url, source, headers, {
+      force: opts.force,
+      cursorKey: "listing",
+      redirectPolicy: "same-origin",
+      method,
+      timeoutMs: 25_000,
+    });
+    validator = cond.validator;
+    if (cond.notModified) return { candidates: [], validator, notModified: true };
+    text = requireOk(cond.res).text();
+  } else {
+    text = requireOk(await fetchListing(url, {
       redirectPolicy: "same-origin",
       method: c.method ?? "GET",
       headers: c.bodyJson ? { ...headers, "content-type": "application/json" } : headers,
       body: c.bodyJson ? JSON.stringify(c.bodyJson) : undefined,
       timeoutMs: 25_000,
     })).text();
+  }
   let data: unknown;
   if (embedded) data = embeddedJson(text, source);
   else {
@@ -236,5 +257,9 @@ export async function fetchJsonList(source: SourceRow): Promise<Candidate[]> {
     });
   }
   if (items.length > 0 && out.length === 0 && !c.requireBoolean && !c.minNumeric) throw new FetchError("no items mapped (check title/url paths)");
-  return out;
+  return { candidates: out, validator, notModified: false };
+}
+
+export async function fetchJsonList(source: SourceRow): Promise<Candidate[]> {
+  return (await readJsonList(source, { force: true })).candidates;
 }

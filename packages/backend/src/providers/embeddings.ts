@@ -1,10 +1,11 @@
 // Text embeddings through receipts, used only for recall. Any OpenAI-compatible /embeddings endpoint
 // (EMBEDDING_BASE_URL, EMBEDDING_API_KEY, EMBEDDING_MODEL); with a DashScope key and nothing else set,
 // Aliyun text-embedding-v4 at 1024 dimensions. Without either, recall compares the texts themselves.
-// The embeddings table is where vectors are kept: once a batch is stored there, its receipt keeps the
-// answer without them, the bulk of a receipt. Recall asks only for texts the table lacks, so a stored
-// batch comes up again only through a concurrent call or texts replaced and back (fillBatch).
-import { config, credential } from "../config.ts";
+// The embeddings table is where vectors are kept while an article stays within recall or reading-context
+// windows: once a batch is stored there, its receipt keeps the answer without them, the bulk of a receipt.
+// Recall asks only for texts the table lacks, so a stored batch comes up again only through a concurrent
+// call or texts replaced or aged out and needed again (fillBatch).
+import { credential, modelCallsEnabled } from "../config.ts";
 import { sql } from "../db.ts";
 import { sha256 } from "../lib/ids.ts";
 import { z } from "zod";
@@ -20,12 +21,12 @@ const VECTOR = EMBEDDING_DIMS > 0 ? z.array(z.number()).length(EMBEDDING_DIMS) :
 
 /** Embeddings are paid model calls: MODEL_CALLS_ENABLED=false switches them off like every other call. */
 export function embeddingsAvailable(): boolean {
-  return config.modelCallsEnabled && !!(credential("models", "EMBEDDING_API_KEY") ?? credential("models", "DASHSCOPE_API_KEY"));
+  return modelCallsEnabled() && !!(credential("models", "EMBEDDING_API_KEY") ?? credential("models", "DASHSCOPE_API_KEY"));
 }
 
 /** Null vectors: the receipt of a batch already stored, which keeps none (see the top of this file). */
 async function embedBatch(texts: string[], subject: string, attemptTag?: string): Promise<{ vectors: number[][] | null; receiptId: number }> {
-  if (!config.modelCallsEnabled) throw new ModelUnavailableError("Model calls are disabled (MODEL_CALLS_ENABLED=false)");
+  if (!modelCallsEnabled()) throw new ModelUnavailableError("Model calls are disabled (MODEL_CALLS_ENABLED=false)");
   const base = own ? credential("models", "EMBEDDING_BASE_URL") ?? "https://api.openai.com/v1" : credential("models", "DASHSCOPE_BASE_URL") ?? "https://dashscope.aliyuncs.com/compatible-mode/v1";
   const key = own ? credential("models", "EMBEDDING_API_KEY") : credential("models", "DASHSCOPE_API_KEY");
   if (!key) throw new ModelUnavailableError("EMBEDDING_API_KEY (or DASHSCOPE_API_KEY) missing");
@@ -145,4 +146,27 @@ export async function ensureEmbeddings(items: Array<{ id: string; text: string }
     if (vector) out.set(i.id, vector);
   }
   return out;
+}
+
+/**
+ * Removes article vectors that have aged past the candidate recall window (`candidateBefore`) and, for
+ * selected publications, past the reading-context window (`selectedBefore`). If an archived item is ever
+ * manually regrouped later, `fillBatch` recomputes its vector on demand.
+ */
+export async function pruneExpiredEmbeddings(opts: { candidateBefore: Date; selectedBefore: Date }): Promise<number> {
+  const removed = await sql`
+    DELETE FROM embeddings e
+    WHERE e.kind = 'article'
+      AND e.created_at < ${opts.candidateBefore}
+      AND NOT EXISTS (
+        SELECT 1 FROM articles a WHERE a.id = e.ref_id AND a.discovered_at >= ${opts.candidateBefore}
+      )
+      AND (
+        e.created_at < ${opts.selectedBefore}
+        OR NOT EXISTS (
+          SELECT 1 FROM publications p
+          WHERE p.article_id = e.ref_id AND p.selected AND p.discovered_at >= ${opts.selectedBefore}
+        )
+      )`;
+  return removed.count;
 }

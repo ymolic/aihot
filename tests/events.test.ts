@@ -10,7 +10,8 @@ import { after, before, test } from "node:test";
 import { closeDb, sql } from "@aihot/backend/db";
 import { detachFromFact, requestRegroup } from "@aihot/backend/events/corrections";
 import { upsertMaterial } from "@aihot/backend/content/materials";
-import { consolidate, linkRelatedStories, liveStory } from "@aihot/backend/events/consolidate";
+import { consolidate, linkRelatedStories } from "@aihot/backend/events/consolidate";
+import { survivingStory } from "@aihot/backend/events/identity";
 import { groupArticle } from "@aihot/backend/events/group";
 import { mergeFactInto, mergeStoryInto } from "@aihot/backend/events/merge";
 import { candidateViews } from "@aihot/backend/events/recall";
@@ -94,7 +95,7 @@ before(async () => {
   const first = await report("first");
   await sql`INSERT INTO fact_articles (fact_id, article_id, role) VALUES (${factId}, ${first}, 'report')`;
   await sql`INSERT INTO story_signals (story_id, article_id, participant_key, source_id, kind, observed_at)
-            VALUES (${storyId}, ${first}, ${`source:${SOURCE}`}, ${SOURCE}, 'editorial', now())`;
+            VALUES (${storyId}, ${first}, ${`source:${SOURCE}`}, ${SOURCE}, 'editorial', now() - interval '1 minute')`;
 });
 after(async () => {
   await provider.close();
@@ -114,7 +115,7 @@ const member = async (fact: number, role = "report", manual = false) => {
   return id;
 };
 const signalIn = (story: number, id: string) =>
-  sql`INSERT INTO story_signals (story_id, article_id, participant_key, source_id, kind, observed_at) VALUES (${story}, ${id}, ${`source:${SOURCE}`}, ${SOURCE}, 'editorial', now())`;
+  sql`INSERT INTO story_signals (story_id, article_id, participant_key, source_id, kind, observed_at) VALUES (${story}, ${id}, ${`source:${SOURCE}`}, ${SOURCE}, 'editorial', now() - interval '1 minute')`;
 
 test("merging facts moves reports, roles, heat and attached posts, and an emptied story's address follows", async () => {
   const into = await newFact();
@@ -267,9 +268,9 @@ test("old story addresses and grouping targets reach the survivor after a long s
     last = next;
   }
   const [survivor] = await sql<{ public_id: string }[]>`SELECT public_id FROM stories WHERE id = ${last.story}`;
-  for (const publicId of [original!.public_id, alias]) assert.deepEqual(await resolveStory(publicId), { kind: "merged", target: survivor!.public_id });
+  for (const publicId of [original!.public_id, alias]) assert.deepEqual(await resolveStory(publicId), { kind: "merged", storyId: last.story, target: survivor!.public_id });
   assert.deepEqual(await resolveStory(survivor!.public_id), { kind: "found", storyId: last.story, publicId: survivor!.public_id });
-  assert.equal(await liveStory(first.story), last.story);
+  assert.equal((await survivingStory(first.story))[0]?.id, last.story);
   // Multi-hop merges flatten merged_into and story_aliases directly onto the surviving story.
   const [flattened] = await sql<{ merged_into: number | null }[]>`SELECT merged_into FROM stories WHERE id = ${first.story}`;
   assert.equal(Number(flattened!.merged_into), last.story);
@@ -742,4 +743,38 @@ test("long report and fact titles stay complete on stories and story development
     SELECT st.title AS story_title, f.title AS fact_title FROM facts f JOIN stories st ON st.id = f.story_id WHERE f.id = ${framed.factId!}`;
   assert.equal(framedRow!.story_title, frameTitle);
   assert.equal(framedRow!.fact_title, frameTitle);
+});
+
+test("concurrent editorial reports of the same new occurrence serialize without duplicate facts or double billing", async () => {
+  hold = gate();
+  hold.open();
+  const sharedTopic = `${randomText()} 联合发布全新一代多模态推理架构`;
+  // Seed an unrelated candidate that recalls via shared phrasing so even the first report exercises judgeBatch.
+  await storyWithRoot(`${sharedTopic} 早期技术预告`, "conc-prior", new Date(Date.now() - 3600_000));
+  const firstId = await report("conc-first", `${sharedTopic} 正式开源公告`, `${sharedTopic} 完整参数与开源协议细节`);
+  const secondId = await report("conc-second", `${sharedTopic} 媒体跟进报道`, `${sharedTopic} 完整参数与开源协议细节补充报道`);
+
+  const beforeHits = provider.hits();
+  let callIndex = 0;
+  const origRelation = relation;
+  try {
+    // First report sees only conc-prior (UNRELATED -> founds new story); second report runs serially after it and joins that new fact.
+    relation = "UNRELATED";
+    const p1 = groupArticle(firstId).then((res) => { relation = "SAME_OCCURRENCE"; return res; });
+    const p2 = groupArticle(secondId);
+    const [r1, r2] = await Promise.all([p1, p2]);
+    callIndex = provider.hits() - beforeHits;
+    assert.equal(r1.verdict, "new-story");
+    assert.equal(r2.verdict, "same-fact");
+    assert.equal(r1.storyId, r2.storyId);
+    assert.equal(r1.factId, r2.factId);
+    assert.equal(callIndex, 3, "1 batch call for firstId + 1 batch + 1 pair review for secondId (no duplicate batch call)");
+  } finally {
+    relation = origRelation;
+  }
+
+  const batchReceipts = await sql<{ subject: string; status: string }[]>`
+    SELECT subject, status FROM receipts WHERE purpose = 'group_article' AND subject IN (${`article:${firstId}`}, ${`article:${secondId}`})`;
+  assert.equal(batchReceipts.length, 2, "each report pays for exactly one group_article batch receipt");
+  assert.ok(batchReceipts.every((r) => r.status === 'completed'), "no receipt is left in received");
 });
