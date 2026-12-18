@@ -15,11 +15,16 @@
 import assert from "node:assert/strict";
 import { before, after, test } from "node:test";
 import { chromium, webkit, expect, type Browser } from "@playwright/test";
+import { ENGLISH } from "@aihot/contracts/english";
 import type { ReportDetail } from "@aihot/contracts/reports";
 import { FIXTURE_AT as at, fakeApi, feedItem, itemDetail, startWebServer, visit, type WebServer } from "./web-server.ts";
 
 const item = feedItem({id:'navigation-fixture',title:'性能检查文章'});
 const detail = itemDetail({id:item.id,title:item.title,originalTitle:'Fixture article'});
+const topic = {
+  slug: "openai", name: "OpenAI", group: "company", groupName: "公司", definition: "Fixture",
+  brand: null, total: 2, poolTotal: 2, recent: 2, indexable: true, latest: null,
+};
 const codeSource='import json\n\nwith open("data.json") as file:\n    data = json.load(file)\n\nfor record in data:\n    print(record["title"])\n';
 const readerBody=Array.from({length:30},(_,i)=>`<p>阅读段落 ${i}：先阅读文章，再查看后面的代码和图片。正文保持可读，图片和代码在需要时增强。</p>`).join('')
   +`<pre><code>${codeSource}</code></pre><pre><code>x = 1</code></pre>`
@@ -42,6 +47,10 @@ const api=fakeApi((url,res,req)=>{
   if(p===failing){res.statusCode=503;return {code:'unavailable'};}
   if(p==='/api/site/search/suggestions')return {topics:[{slug:'openai',name:'OpenAI',group:'company'}],hot:[{rank:1,title:'建议版本 '+suggestionsVersion,to:'/story/fixture'}]};
   if(p==='/api/site/topics')return {groups:[],topics:[{slug:'openai',name:'OpenAI',group:'company',definition:'Fixture',brand:null,total:0,recent:0,indexable:false,latest:null}]};
+  if (p === "/api/site/topics/openai" || p === "/api/site/en/topics/openai") {
+    const page = Number(url.searchParams.get("page"));
+    return { topic, modules: {}, items: [item], tagTopics: {}, page, pageCount: 2, pageSize: 1 };
+  }
   if(p==='/api/site/hot')return {computedAt:at,windowHours:48,entries:[{rank:1,story:{publicId:'fixture',title:'建议版本 '+suggestionsVersion},heat:10,trend:'flat',trendPct:0,badges:[],participantCount:0,sourceCount:0,sourceNames:[],participants:[],spark:[],summary:null,latest:null,cover:null}]};
   if(p==='/api/site/timeline'){
     res.setHeader('X-Accel-Expires','@'+(Math.floor(Date.now()/1000)+ttl));
@@ -53,7 +62,15 @@ const api=fakeApi((url,res,req)=>{
     }
     return {filters:{channel:'all',category,tag:null},cards:[{key:shown.id,anchorAt:at,item:shown,group:null}],nextCursor:null,hot:null,dayCounts:{'2026-10-04':1}};
   }
-  if(p==='/api/site/pool'){
+  if(p==='/api/site/pool'||p==='/api/site/en/pool'){
+    if(url.searchParams.get('q')==='OpenAI'){
+      const tab=url.searchParams.get('tab')==='relevance'?'relevance':'time';
+      const latest=feedItem({id:'latest',title:'Latest'});
+      const first=feedItem({id:'first',title:'First',timelineAt:'2026-09-05T07:00:00Z'});
+      const second=feedItem({id:'second',title:'Second',timelineAt:'2026-09-05T06:00:00Z'});
+      const items=tab==='relevance'?[first,latest,second]:[latest,first,second];
+      return {filters:{channel:'all',category:null,tag:null,q:'OpenAI',tab},items,page:1,pageCount:1,total:3,todayCount:0,freshness:at};
+    }
     const page=Number(url.searchParams.get('page')||1);
     return {filters:{channel:'all',category:null,tag:null,q:null,tab:'time'},items:[{...item,title:'全部第 '+page+' 页'}],page,pageCount:3,total:3,todayCount:1,freshness:at};
   }
@@ -83,6 +100,32 @@ before(async()=>{
 after(async()=>{
   await chrome?.close();await safari?.close();
   await web?.stop();
+});
+
+test("WebKit can open a topic directly and turn to its archive without reloading the site", async () => {
+  for (const prefix of ENGLISH ? ["", "/en"] : [""]) {
+    const page = await safari.newPage();
+    try {
+      const path = prefix + "/topics/openai";
+      const errors: string[] = [];
+      page.on("pageerror", error => errors.push(error.message));
+      page.on("console", message => {
+        if (message.type() === "error" && /TypeError|ReferenceError/.test(message.text())) errors.push(message.text());
+      });
+      await visit(page, origin + path);
+      await expect(page).toHaveTitle(/OpenAI/);
+      await expect(page.getByRole("heading", { level: 1, name: /OpenAI/ })).toBeVisible();
+      const archive = page.locator(`main a[href="${path}/page/2"]`).first();
+      const navigation = page.waitForResponse(response => new URL(response.url()).pathname === path + "/page/2.data");
+      await archive.click();
+      assert.equal((await navigation).status(), 200);
+      await expect(page).toHaveTitle(prefix ? /Page 2/ : /第 2 页/);
+      await expect(page.getByRole("link", { name: item.title, exact: true }).first()).toBeVisible();
+      assert.deepEqual(errors, []);
+    } finally {
+      await page.close();
+    }
+  }
 });
 
 // One engine per behaviour: WebKit for what phone readers do (iPhone Safari), Chromium for desktop-only
@@ -123,7 +166,7 @@ test('hover downloads nothing, a press fetches article data once for its click, 
     await link.evaluate(a=>{for(const type of ['touchstart','touchmove'])a.dispatchEvent(new TouchEvent(type,{bubbles:true,cancelable:true,composed:true}));});
     await page.clock.install();
     await link.hover();await page.clock.runFor(300);
-    await page.getByRole('heading',{name:'精选',exact:true}).click();
+    await page.getByRole('heading',{level:1}).click();
     assert.equal(hits.slice(start).filter(x=>x.startsWith('/api/site/items/')).length,0);
     await link.click();await expect(page.getByText('固定正文',{exact:true})).toBeVisible();
     assert.equal(hits.slice(start).filter(x=>x.startsWith('/api/site/items/')).length,1,'the click reuses the prefetch its press started');
@@ -132,9 +175,30 @@ test('hover downloads nothing, a press fetches article data once for its click, 
       await visit(freshPage,origin+'/');failing='/api/site/items/navigation-fixture';
       const failed=freshPage.waitForResponse(r=>r.url().includes('/items/navigation-fixture.data')&&r.status()===503);
       await freshPage.getByRole('link',{name:'性能检查文章',exact:true}).dispatchEvent('pointerdown',press);await failed;
-      await expect(freshPage.getByRole('heading',{name:'精选',exact:true})).toBeVisible();
+      await expect(freshPage.getByRole('heading',{level:1})).toBeVisible();
     }finally{await fresh.close();}
   }finally{failing='';await context.close();}
+});
+
+test('readers can open an article from a homepage with a double slash and return to their filter', async () => {
+  const context = await chrome.newContext();
+  const page = await context.newPage();
+  const home = origin + '//?category=ai-models';
+  try {
+    await visit(page, home);
+    await expect(page).toHaveURL(home);
+    const link = page.getByRole('link', { name: '分类 ai-models', exact: true });
+    await link.hover();
+    await page.mouse.down();
+    await expect(link).toBeVisible();
+    await page.mouse.up();
+    await expect(page.getByText('固定正文', { exact: true })).toBeVisible();
+    await page.goBack();
+    await expect(page).toHaveURL(home);
+    await expect(link).toBeVisible();
+  } finally {
+    await context.close();
+  }
 });
 
 test('SSR all-pages and report kinds return offline with their own content',async()=>{
@@ -170,6 +234,22 @@ test('a past month opened on the daily archive does not travel to the weekly pag
     // the archive column must list the week itself.
     await expect(page.getByRole('navigation',{name:'周报历史'}).locator('a[href="/weekly/2026-W40"]')).toBeVisible();
   }finally{await context.close();}
+});
+
+// Relevance splits September 5 into two runs. Switching back used to leave the first one above the latest result.
+test('search sorting keeps each report exactly once when relevance splits a day',async()=>{
+  const page=await chrome.newPage();
+  try{
+    for(const base of ENGLISH?['/all','/en/all']:['/all']){
+      await visit(page,origin+base+'?q=OpenAI');
+      const titles=page.locator('main article h3');
+      await expect(titles).toHaveText(['Latest','First','Second']);
+      await page.getByRole('link',{name:/^(按相关度|Most relevant)/}).click();
+      await expect(titles).toHaveText(['First','Latest','Second']);
+      await page.getByRole('link',{name:/^(按时间|Newest)/}).click();
+      await expect(titles).toHaveText(['Latest','First','Second']);
+    }
+  }finally{await page.close();}
 });
 
 // A prefetch of the newly selected link must not be mistaken for an explicit refresh of that page.

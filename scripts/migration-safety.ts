@@ -2,7 +2,7 @@
 // Production, 2026-10-02: a strong lock, a whole-table backfill and a plain index build inside one migration
 // transaction blocked public reads and writes for two minutes.
 export const FIRST_ONLINE_MIGRATION = 55;
-export type MigrationPlan = { kind: "transaction" | "validation" | "statistics" } | { kind: "index"; index: string; table: string };
+export type MigrationPlan = { kind: "transaction" | "validation" | "statistics" } | { kind: "drop-index"; index: string } | { kind: "index"; index: string; table: string };
 
 // Keep quoted values opaque, including their semicolons and comment markers. SQL bodies are not in
 // the accepted vocabulary; rejecting them also prevents hiding writes in DO or function definitions.
@@ -78,6 +78,11 @@ export function migrationPlan(text: string): MigrationPlan {
     if (!match) throw new Error("indexes require CREATE INDEX CONCURRENTLY IF NOT EXISTS");
     return { kind: "index", index: match[2], table: match[3].replace(/ \. /g, ".") };
   }
+  if (/^drop index\b/i.test(sql)) {
+    const match = new RegExp(`^drop index concurrently if exists (${IDENT})$`, "i").exec(sql);
+    if (!match) throw new Error("use DROP INDEX CONCURRENTLY IF EXISTS with one index name");
+    return { kind: "drop-index", index: match[1] };
+  }
   if (new RegExp(`^alter table ${RELATION} validate constraint ${IDENT}$`, "i").test(sql)) return { kind: "validation" };
   // These take SHARE UPDATE EXCLUSIVE, which permits ordinary reads and writes. Keep ANALYZE
   // scoped to named columns of one table; SKIP_LOCKED could silently leave its statistics unbuilt.
@@ -91,13 +96,25 @@ export function migrationPlan(text: string): MigrationPlan {
   // the change, and the release running while it applies no longer reads or writes it.
   if (new RegExp(`^drop table if exists ${RELATION}$`, "i").test(sql)) return { kind: "transaction" };
   if (!singleAction(tokens)) throw new Error("use one ALTER TABLE action per statement");
-  // Only these per-table vacuum triggers: catalog changes under SHARE UPDATE EXCLUSIVE, without
-  // disabling maintenance, changing its resource limits or broadening the storage-parameter syntax.
-  const vacuum = new RegExp(`^alter table ${RELATION} set \\( (.*) \\)$`, "i").exec(sql);
-  if (vacuum) {
-    const parameters = vacuum[1].split(" , ").map((part) => /^(autovacuum_vacuum(?:_insert)?_scale_factor) = (\d+(?:\.\d+)?)$/i.exec(part));
-    if (parameters.every((parameter) => parameter && Number(parameter[2]) > 0 && Number(parameter[2]) <= 1)
-      && new Set(parameters.map((parameter) => parameter![1].toLowerCase())).size === parameters.length) return { kind: "transaction" };
+  // Catalog-only storage changes. Reject duplicate names, rewrites and disabled maintenance.
+  const storage = new RegExp(`^alter table ${RELATION} set \\( (.*) \\)$`, "i").exec(sql);
+  if (storage) {
+    const seen = new Set<string>();
+    const safe = storage[1].toLowerCase().split(" , ").every((part) => {
+      const match = /^(\w+) = (\d+(?:\.\d+)?)$/.exec(part);
+      if (!match) return false;
+      const [, name, value] = match;
+      if (seen.has(name)) return false;
+      seen.add(name);
+      const n = Number(value);
+      if (/^autovacuum_(?:vacuum(?:_insert)?|analyze)_scale_factor$/.test(name)) {
+        return n > 0 && (/^0+\./.test(value) || /^0*1(?:\.0+)?$/.test(value));
+      }
+      if (!/^\d+$/.test(value)) return false;
+      if (name === "fillfactor") return n >= 50 && n <= 100;
+      return /^autovacuum_(?:vacuum|analyze)_threshold$/.test(name) && n >= 10 && n <= 10000;
+    });
+    if (safe) return { kind: "transaction" };
   }
   if (new RegExp(`^alter table ${RELATION} drop (?:column|constraint) if exists ${IDENT}$`, "i").test(sql)) return { kind: "transaction" };
   if (addColumn.test(sql)) {
@@ -106,5 +123,94 @@ export function migrationPlan(text: string): MigrationPlan {
   }
   if (alterDefault.test(sql)) return { kind: "transaction" };
   if (new RegExp(`^alter table ${RELATION} add constraint ${IDENT} (?:check \\(.*\\)|foreign key \\(.*\\) references .*) not valid$`, "i").test(sql)) return { kind: "transaction" };
-  throw new Error(`not safe for an online migration: ${sql.slice(0, 180)}. Use constant-default columns, NOT VALID then separate validation, concurrent indexes, column MCV statistics with separate column ANALYZE, bounded per-table vacuum scale factors, or DROP TABLE IF EXISTS / DROP COLUMN IF EXISTS / DROP CONSTRAINT IF EXISTS for one object nothing uses; backfill data in bounded batches outside release migrations.`);
+  throw new Error(`not safe for an online migration: ${sql.slice(0, 180)}. Use constant-default columns, NOT VALID then separate validation, concurrent indexes, column MCV statistics with separate column ANALYZE, bounded per-table storage parameters, or DROP TABLE IF EXISTS / DROP COLUMN IF EXISTS / DROP CONSTRAINT IF EXISTS for one object nothing uses; backfill data in bounded batches outside release migrations.`);
+}
+
+/**
+ * Column names that indicate stored web snapshots, raw HTML or large response blobs, which belong on
+ * compressed local disk (`content/web-page.ts` `writePageSnapshot`) rather than PostgreSQL TOAST.
+ * Metadata identifiers such as `snapshot_id` or `source_snapshot_ids` are intentionally excluded.
+ */
+export const LARGE_BLOB_COLUMN_PATTERN =
+  /^(?:.*_)?(?:snapshot(?:_(?:text|html|body|md|markdown|json|data|blob))?|page_snapshot|web_snapshot|dom_snapshot|html_snapshot|raw_html|page_html|full_html|html_body|body_html|rendered_html|html_content|raw_body|raw_page|page_text|page_body|page_markdown|raw_markdown|raw_response|full_response)$/i;
+
+const LARGE_BLOB_TYPES = new Set(["text", "bytea", "json", "jsonb", "varchar", "character"]);
+const TABLE_CONSTRAINT_KEYWORDS = new Set(["constraint", "primary", "unique", "check", "foreign", "exclude"]);
+
+function unquoteIdent(token: string): string {
+  return token.startsWith('"') && token.endsWith('"') ? token.slice(1, -1).replaceAll('""', '"') : token.toLowerCase();
+}
+
+function columnTypeWord(tokens: readonly string[], startIdx: number): string | null {
+  const first = tokens[startIdx];
+  if (!first) return null;
+  if (tokens[startIdx + 1] === "." && tokens[startIdx + 2]) return unquoteIdent(tokens[startIdx + 2]!);
+  return unquoteIdent(first);
+}
+
+/**
+ * Checks new migrations for non-core web snapshots / raw HTML blob columns added via CREATE TABLE or
+ * ALTER TABLE ADD COLUMN (DROP COLUMN is always allowed).
+ */
+export function migrationDataPlacementViolations(text: string): string[] {
+  const problems: string[] = [];
+  for (const tokens of statements(text)) {
+    const lower = tokens.map((t) => t.toLowerCase());
+    if (lower[0] === "create" && lower[1] === "table") {
+      let i = 2;
+      if (lower[i] === "if" && lower[i + 1] === "not" && lower[i + 2] === "exists") i += 3;
+      const open = tokens.indexOf("(", i);
+      if (open < 0) continue;
+      const table = unquoteIdent(tokens[open - 1]!);
+      let depth = 0;
+      let segment: string[] = [];
+      const flush = () => {
+        if (segment.length >= 2) {
+          const col = unquoteIdent(segment[0]!);
+          const typeWord = columnTypeWord(segment, 1);
+          if (!TABLE_CONSTRAINT_KEYWORDS.has(col) && typeWord && LARGE_BLOB_TYPES.has(typeWord) && LARGE_BLOB_COLUMN_PATTERN.test(col)) {
+            problems.push(`${table}.${col}: store web snapshots and raw HTML on local compressed disk (content/web-page.ts writePageSnapshot), not in PostgreSQL`);
+          }
+        }
+        segment = [];
+      };
+      for (let k = open + 1; k < tokens.length; k++) {
+        const tok = tokens[k]!;
+        if (tok === "(") { depth++; segment.push(tok); }
+        else if (tok === ")") {
+          if (depth === 0) { flush(); break; }
+          depth--;
+          segment.push(tok);
+        } else if (tok === "," && depth === 0) flush();
+        else segment.push(tok);
+      }
+      continue;
+    }
+    if (lower[0] === "alter" && lower[1] === "table") {
+      const addIdx = lower.indexOf("add");
+      if (addIdx >= 0 && lower[addIdx + 1] === "column") {
+        const table = unquoteIdent(tokens[addIdx - 1]!);
+        let colIdx = addIdx + 2;
+        if (lower[colIdx] === "if" && lower[colIdx + 1] === "not" && lower[colIdx + 2] === "exists") colIdx += 3;
+        const colTok = tokens[colIdx];
+        const typeWord = columnTypeWord(tokens, colIdx + 1);
+        if (!colTok || !typeWord) continue;
+        const col = unquoteIdent(colTok);
+        if (LARGE_BLOB_TYPES.has(typeWord) && LARGE_BLOB_COLUMN_PATTERN.test(col)) {
+          problems.push(`${table}.${col}: store web snapshots and raw HTML on local compressed disk (content/web-page.ts writePageSnapshot), not in PostgreSQL`);
+        }
+        continue;
+      }
+      const alterColIdx = lower.indexOf("alter", 2);
+      if (alterColIdx >= 0 && lower[alterColIdx + 1] === "column" && lower[alterColIdx + 3] === "set" && lower[alterColIdx + 4] === "default") {
+        const table = unquoteIdent(tokens[alterColIdx - 1]!);
+        const col = unquoteIdent(tokens[alterColIdx + 2]!);
+        const defTok = (lower[alterColIdx + 5] ?? "").trim();
+        if (LARGE_BLOB_COLUMN_PATTERN.test(col) && defTok !== "null") {
+          problems.push(`${table}.${col}: do not set a non-NULL DEFAULT on a large snapshot/HTML column`);
+        }
+      }
+    }
+  }
+  return problems;
 }

@@ -29,7 +29,8 @@ export { pageHeaders as headers } from "../lib/api.server";
 export const { clientLoader, shouldRevalidate } = pageReuse<typeof loader>();
 
 export async function loader({ request }: { request: Request }) {
-  return cachedPage(120, { hot: await loadOr404<HotResponse>(apiIn("/hot", localeOf(pagePathname(request))), { signal: request.signal }) });
+  const upstream = new Headers();
+  return cachedPage(120, { hot: await loadOr404<HotResponse>(apiIn("/hot", localeOf(pagePathname(request))), { responseHeaders: upstream, signal: request.signal }) }, upstream);
 }
 
 export function meta({ loaderData, location }: Route.MetaArgs) {
@@ -53,6 +54,8 @@ export function meta({ loaderData, location }: Route.MetaArgs) {
       `${lead && `${lead} `}The 10 most-discussed ${SITE.subject} stories of the last 48 hours, with their heat, trend and who is covering them.`,
     ),
     path: "/hot",
+    markdown: "/api/v1/agent/hot",
+    markdownEn: "/api/v1/agent/hot?lang=en",
     image: "/og/pages/hot.png",
     jsonLd: [
       ...(entries.length ? [archiveLd("/hot", title, entries.map((e) => ({ path: `/story/${e.story.publicId}`, name: e.story.title })), locale)] : []),

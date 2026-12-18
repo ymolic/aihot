@@ -29,6 +29,7 @@ export const { clientLoader, shouldRevalidate } = pageReuse<typeof loader>();
 const ALL_TITLE = L(subjectAfter("全部", "动态"), `All ${SITE.subject} News`);
 
 export async function loader({ request }: Route.LoaderArgs) {
+  const upstream = new Headers();
   const url = new URL(request.url);
   const locale = localeOf(pagePathname(request));
   const q = url.searchParams.get("q")?.trim().slice(0, 200) || null;
@@ -38,11 +39,14 @@ export async function loader({ request }: Route.LoaderArgs) {
   const data = await loadOr404<PoolResponse>(
     listPath(apiIn("/pool", locale), { ...filterParams(readFilters(url.searchParams)), q, tab, page: page > 1 ? page : null }),
     // The busy page keeps the search, so it can be tried again as it was.
-    { signal: request.signal, busyRedirect: localizePath(`/all/search-busy${url.search}`, locale) },
+    { responseHeaders: upstream, signal: request.signal, busyRedirect: localizePath(`/all/search-busy${url.search}`, locale) },
   );
   // Past the last page of what there is: the last page, with the same search and filters.
   if (data.total > 0 && data.page > data.pageCount) throw redirect(localizePath(pageHref(url.searchParams, data.pageCount), locale));
-  return cachedPage(60, { data });
+  // Only searches display the site-wide update time. An unrelated publication must not
+  // change a filtered list's validator. Searches, in turn, never show the daily count.
+  const pageData = q ? { ...data, todayCount: null } : { ...data, freshness: null };
+  return cachedPage(60, { data: pageData }, upstream);
 }
 
 export function meta({ loaderData, location }: Route.MetaArgs) {
@@ -92,7 +96,7 @@ export default function AllPage() {
   const filtered = f.channel !== "all" || !!f.category || !!f.tag;
   const clearFilters = feedListPath("/all", params, { category: null, channel: null, tag: null });
   const title = f.q ? t(`搜索“${f.q}”`, `Search: “${f.q}”`) : f.tag ? (shownTag ? `#${shownTag}` : t("标签筛选", "Tag filter")) : null;
-  const updated = beijingTime(data.freshness);
+  const updated = data.freshness && beijingTime(data.freshness);
   const found = data.total >= 2000 ? t("2000+", "2,000+") : formatCount(data.total, locale);
   // Searches are remembered in this browser for the phone search (listed in the privacy notice).
   useEffect(() => {

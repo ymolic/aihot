@@ -6,7 +6,7 @@
 import { execFile } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { mkdir, readdir, rm, stat } from "node:fs/promises";
+import { mkdir, open, readdir, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { beijingDate, beijingWeekday } from "@aihot/contracts/time";
@@ -72,8 +72,8 @@ async function fileSha256(file: string): Promise<string> {
 }
 
 const EMPTY_SHA = hex("");
-/** One part per request: 64 MB keeps a slow link from holding one open long enough to be cut. */
-const PART_SIZE = 64 * 1024 * 1024;
+/** One part per request: 16 MiB keeps a slow link from holding one open long enough to be cut. */
+const PART_SIZE = 16 * 1024 * 1024;
 /** Below this a single PUT is cheaper than three requests and just as reliable. */
 const MULTIPART_FROM = 100 * 1024 * 1024;
 const ATTEMPTS = 3;
@@ -94,9 +94,18 @@ async function putPart(send: () => Promise<Response>): Promise<Response> {
 
 /** The bytes of one part, buffered so it can be signed and retried. */
 async function readPart(file: string, start: number, length: number): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of createReadStream(file, { start, end: start + length - 1 })) chunks.push(chunk as Buffer);
-  return Buffer.concat(chunks);
+  const handle = await open(file, "r");
+  try {
+    const part = Buffer.allocUnsafe(length);
+    for (let offset = 0; offset < length;) {
+      const { bytesRead } = await handle.read(part, offset, length - offset, start + offset);
+      if (!bytesRead) throw new Error("Backup ended before the expected part length");
+      offset += bytesRead;
+    }
+    return part;
+  } finally {
+    await handle.close();
+  }
 }
 
 /**
@@ -116,7 +125,7 @@ export async function upload(
     return;
   }
 
-  const partSize = limits.partSize ?? PART_SIZE;
+  const partSize = limits.partSize ?? Math.max(PART_SIZE, Math.ceil(size / 10_000));
   const sign = (method: string, target: URL, payloadHash: string, headers: Record<string, string>) =>
     signV4({ method, url: target, region: s.region, accessKey: s.secretId, secretKey: s.secretKey, payloadHash, headers });
 
@@ -198,9 +207,9 @@ export async function runBackup(now = new Date()) {
     env[key === "user" ? "PGUSER" : "PGPASSWORD"] = decodeURIComponent(option.slice(separator + 1));
     return false;
   }).join("&");
-  // Raw analytics events keep their table but not their rows: the privacy notice keeps them 30 days, a backup
-  // lives up to 100, and their daily aggregates and visitor states are tables of their own.
-  await run("pg_dump", ["--format=custom", "--compress=6", "--no-owner", "--exclude-table-data=analytics_events", "--file", dump, connection.href], { env, maxBuffer: 16 * 1024 * 1024 });
+  // Raw analytics events and 30-day error signatures keep their tables but not their rows: the privacy notice
+  // keeps them 30 days, a backup lives up to 100, and daily aggregates and visitor states are tables of their own.
+  await run("pg_dump", ["--format=custom", "--compress=6", "--no-owner", "--exclude-table-data=analytics_events", "--exclude-table-data=ops_error_signatures", "--file", dump, connection.href], { env, maxBuffer: 16 * 1024 * 1024 });
   // Verify before shipping: the archive must list cleanly.
   await run("pg_restore", ["--list", dump], { maxBuffer: 64 * 1024 * 1024 });
   const files = path.join(dir, `${name}-files-${stamp}.tar.gz`);
@@ -211,7 +220,7 @@ export async function runBackup(now = new Date()) {
   // key remains). Without the internal chat they stay here for good, referred to as local: files.
   let filesError: string | null = null;
   try {
-    for (const d of screenshotsForwarded() ? ["uploads"] : ["uploads", FEEDBACK_SCREENSHOTS_DIR]) {
+    for (const d of screenshotsForwarded() ? ["uploads", "page-snapshots"] : ["uploads", "page-snapshots", FEEDBACK_SCREENSHOTS_DIR]) {
       const info = await stat(path.join(config.dataDir, d)).catch((error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT") return null;
         throw error;

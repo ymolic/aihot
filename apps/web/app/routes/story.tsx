@@ -4,11 +4,12 @@ import { IntentLink } from "../components/ui/IntentLink";
 import { useLoaderData, useLocation } from "react-router";
 import type { Route } from "./+types/story";
 import { STORY_INDEX_MIN_SOURCES, type StoryDetail, type StoryReportView } from "@aihot/contracts/site";
+import { WAITING_ENGLISH_SECONDS } from "@aihot/contracts/english";
 import { SITE } from "@aihot/site";
 import { linkMentions } from "@aihot/contracts/mentions";
 import { addressRuns } from "@aihot/contracts/addresses";
 import { MentionText } from "../components/ui/MentionText";
-import { cachedPage, loadOr404, pagePathname } from "../lib/api.server";
+import { cachedPage, englishDemandHeaders, loadOr404, pagePathname } from "../lib/api.server";
 import { pageReuse } from "../lib/page-reuse";
 import { breadcrumbLd, pageMeta, storyArticleLd, storyLd, titled, titleCacheSeconds } from "../lib/seo";
 import { beijingDate, beijingTime } from "@aihot/contracts/time";
@@ -35,9 +36,19 @@ export { pageHeaders as headers } from "../lib/api.server";
 export const { clientLoader, shouldRevalidate } = pageReuse<typeof loader>();
 
 export async function loader({ params, request }: Route.LoaderArgs) {
+  const upstream = new Headers();
   const locale = localeOf(pagePathname(request));
-  const story = await loadOr404<StoryDetail>(apiIn(`/stories/${encodeURIComponent(params.publicId)}`, locale), { signal: request.signal, merged: (id) => localizePath(`/story/${id}`, locale) });
-  return cachedPage(titleCacheSeconds(300, locale, story.sourceCount >= STORY_INDEX_MIN_SOURCES ? story.title : null), { story });
+  const story = await loadOr404<StoryDetail>(apiIn(`/stories/${encodeURIComponent(params.publicId)}`, locale), {
+    responseHeaders: upstream,
+    signal: request.signal,
+    merged: (id) => localizePath(`/story/${id}`, locale),
+    headers: englishDemandHeaders(request, locale),
+  });
+  // Settled historical events change rarely and are explicitly purged on updates; watching/active stay shorter.
+  const sharedSeconds = story.status === "settled" ? 21_600 : story.status === "watching" ? 1_800 : 300;
+  const waitingEn = story.sourceCount >= STORY_INDEX_MIN_SOURCES && story.enIndexable === false;
+  const ttl = waitingEn ? Math.min(sharedSeconds, WAITING_ENGLISH_SECONDS) : titleCacheSeconds(sharedSeconds, locale, story.sourceCount >= STORY_INDEX_MIN_SOURCES ? story.title : null);
+  return cachedPage(ttl, { story }, upstream);
 }
 
 export function meta({ loaderData, location }: Route.MetaArgs) {
@@ -54,10 +65,13 @@ export function meta({ loaderData, location }: Route.MetaArgs) {
       `${s.reportCount} ${s.reportCount === 1 ? "report" : "reports"} from ${s.sourceCount} ${s.sourceCount === 1 ? "source" : "sources"}: the full timeline and the latest updates.`,
     ),
     path: `/story/${s.publicId}`,
+    markdown: `/api/v1/agent/stories/${s.publicId}`,
+    markdownEn: `/api/v1/agent/stories/${s.publicId}?lang=en`,
     image: `/og/stories/${s.publicId}.png`,
     type: "article",
     // Single-source clusters only repeat that source's own pages, which stand in search instead.
-    noindex: s.sourceCount < STORY_INDEX_MIN_SOURCES,
+    noindex: s.sourceCount < STORY_INDEX_MIN_SOURCES || (locale === "en" && s.enIndexable === false),
+    enIndexable: s.enIndexable,
     jsonLd: [
       storyLd(s, locale),
       ...(article ? [article] : []),

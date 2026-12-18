@@ -11,6 +11,7 @@ import { sha256 } from "../lib/ids.ts";
 import { isXVideoUrl } from "../lib/video-url.ts";
 import { FetchError, type Candidate, type SourceRow } from "./types.ts";
 import { xHandle } from "./account.ts";
+import { wantsUnfilteredX } from "./uses.ts";
 
 function avatar(url: string | undefined): string | null {
   // Larger avatar than the default 48px thumbnail.
@@ -193,9 +194,16 @@ export function tweetToCandidate(t: SdTweet): Candidate {
   };
 }
 
+const RECEIPT_WINDOW_MS = 1_800_000;
+
+/** Half-hour receipt bucket start (ms): retries in the same bucket share one receipt identity and delayed ceiling. */
+export function receiptWindowStart(now = Date.now()): number {
+  return Math.floor(now / RECEIPT_WINDOW_MS) * RECEIPT_WINDOW_MS;
+}
+
 /** Half-hour receipt window: a retried fetch in the same window reuses the paid response. */
 function windowKey(now = Date.now()): string {
-  return new Date(Math.floor(now / 1_800_000) * 1_800_000).toISOString();
+  return new Date(receiptWindowStart(now)).toISOString();
 }
 
 /** Pages of new posts read per run after a watermark; a longer search continues in later runs. */
@@ -267,8 +275,8 @@ export interface XFetch extends Omit<XRead, "tweets"> {
  * the old watermark, so nothing in between is skipped. Without a watermark (a source's very first
  * fetch) one page is read: its import is bounded anyway.
  */
-export async function readXSearch(base: string, opts: { lastId: string | null; backlog: XBacklog[]; subject: string; type?: "Latest" | "Top" }): Promise<XRead> {
-  const { lastId } = opts;
+export async function readXSearch(base: string, opts: { lastId: string | null; maxId?: string | null; backlog: XBacklog[]; subject: string; type?: "Latest" | "Top" }): Promise<XRead> {
+  const { lastId, maxId = null } = opts;
   // One stretch per query, and none left over for days. A shard's stretches travel with its accounts, so
   // regrouping can leave copies of the same query at different positions in several shards, each of them
   // buying the same pages again; a stretch the page limit never catches up with only buys archived posts.
@@ -292,11 +300,12 @@ export async function readXSearch(base: string, opts: { lastId: string | null; b
     searchTweets(query, { purpose: "source_fetch", subject: opts.subject, window, type: opts.type ?? "Latest", cursor });
   const all: SdTweet[] = [];
   const receiptIds = new Set<number>();
-  const query = lastId ? `${base} since_id:${lastId}` : base;
+  const query = [base, lastId ? `since_id:${lastId}` : null, maxId ? `max_id:${maxId}` : null].filter(Boolean).join(" ");
+  const emptyWindow = Boolean(lastId && maxId && BigInt(lastId) >= BigInt(maxId));
   let cursor: string | null = null;
   let pages = 0;
   let truncated = false;
-  for (;;) {
+  for (; !emptyWindow;) {
     let res: Awaited<ReturnType<typeof search>>;
     try {
       res = await search(query, cursor);
@@ -348,8 +357,8 @@ export async function readXSearch(base: string, opts: { lastId: string | null; b
 
   const seen = new Set<string>();
   const tweets = all.filter((t) => !t.retweeted_status && !seen.has(t.id_str) && !!seen.add(t.id_str));
-  const maxId = tweets.reduce<string | null>((m, t) => (m === null || BigInt(t.id_str) > BigInt(m) ? t.id_str : m), lastId);
-  return { tweets, receiptIds: [...receiptIds], lastId: maxId, backlog, pages, truncated, backlogPages, dropped };
+  const newestId = tweets.reduce<string | null>((m, t) => (m === null || BigInt(t.id_str) > BigInt(m) ? t.id_str : m), lastId);
+  return { tweets, receiptIds: [...receiptIds], lastId: newestId, backlog, pages, truncated, backlogPages, dropped };
 }
 
 /**
@@ -358,7 +367,7 @@ export async function readXSearch(base: string, opts: { lastId: string | null; b
  */
 export async function fetchXSearch(source: SourceRow, since?: string): Promise<XFetch> {
   const handle = selfThreadHandle(source);
-  const base = handle ? `from:${handle} (-filter:replies OR filter:self_threads)` : String(source.config.query ?? "");
+  const base = handle ? shardQuery([handle], true) : String(source.config.query ?? "");
   if (!base) throw new FetchError("query missing");
   const { tweets, ...read } = await readXSearch(base, {
     lastId: since ?? source.cursor?.lastTweetId ?? null,
@@ -376,9 +385,29 @@ export async function fetchXSearch(source: SourceRow, since?: string): Promise<X
 const SHARDABLE = /^from:[A-Za-z0-9_]{1,15} -filter:replies$/i;
 /** The same test in SQL, for the schedulers. */
 export const SHARDABLE_SQL = "^from:[A-Za-z0-9_]{1,15} -filter:replies$";
-/** SocialData refuses queries over 512 characters; the since_id watermark takes about 30 of them. */
+/** SocialData refuses queries over 512 characters; since_id takes ~30 and max_id another ~28. */
 const SHARD_QUERY_MAX = 470;
+const DELAYED_SHARD_QUERY_MAX = 442;
 const SHARD_MAX_ACCOUNTS = 24;
+/**
+ * Minimum likes and maturity delay for engagement-filtered hot-signal X shards. Waiting an hour lets
+ * posts settle past X's search index lag (eliminating ten-minute overlap duplicates) and accumulate
+ * likes before server-side filtering drops low-engagement noise.
+ */
+export const HOT_SIGNAL_MIN_FAVES = 5;
+export const HOT_SIGNAL_DELAY_MS = 60 * 60_000;
+const OFFICIAL_TIERS = new Set(["T1", "T1_5"]);
+
+/**
+ * Hot-signal X source eligible for delayed, engagement-filtered shards (`min_faves:5`, 60m delay):
+ * stays filtered even when modules also read it, unless it is an official account (`T1`/`T1_5`) or
+ * one of its uses explicitly asks for unfiltered real-time X reads (`unfilteredX`).
+ */
+export function signalFilteredX(s: Pick<SourceRow, "participation_mode"> & { tier?: string | null; uses?: readonly string[] }): boolean {
+  if (s.participation_mode !== "hot_signal") return false;
+  if (s.tier && OFFICIAL_TIERS.has(s.tier)) return false;
+  return !wantsUnfilteredX(s.uses ?? []);
+}
 
 /** The account a source reads, when it can share a search: a plain query and a watermark already set. */
 export function shardHandle(s: Pick<SourceRow, "kind" | "config" | "cursor">): string | null {
@@ -392,10 +421,16 @@ export function selfThreadHandle(s: Pick<SourceRow, "config">): string | null {
   return SHARDABLE.test(String(s.config.query ?? "")) ? xHandle(s.config) : null;
 }
 
-export function shardQuery(handles: string[], selfThreads: string[] = []): string {
-  const posts = `(${handles.map((h) => `from:${h}`).join(" OR ")}) -filter:replies`;
-  const own = handles.filter((h) => selfThreads.includes(h));
-  return own.length ? `(${posts} OR (${own.map((h) => `from:${h}`).join(" OR ")}) filter:self_threads)` : posts;
+/**
+ * One search for accounts that share the same reply and engagement policy. Keeping both reply
+ * filters in one parenthesized group avoids nested OR clauses with different filter operators (from
+ * 2026-12-05 X's search stopped returning original posts for `((from:...) -filter:replies OR (from:...) filter:self_threads)`
+ * and answered HTTP 200 with only self-thread replies), and writes each handle once.
+ */
+export function shardQuery(handles: string[], includeSelfThreads = false, minFaves = 0): string {
+  const authors = handles.length === 1 ? `from:${handles[0]}` : `(${handles.map((h) => `from:${h}`).join(" OR ")})`;
+  const replyFilter = includeSelfThreads ? "(-filter:replies OR filter:self_threads)" : "-filter:replies";
+  return minFaves > 0 ? `${authors} ${replyFilter} min_faves:${minFaves}` : `${authors} ${replyFilter}`;
 }
 
 export interface XShard {
@@ -405,26 +440,39 @@ export interface XShard {
 }
 
 /**
- * Accounts that can share a search, per participation mode, in a stable order (by source id) and
- * packed into queries under the length limit. The same sources give the same shards, so a shard's
- * accounts stay together between runs; a source added or removed shifts only the shards after it.
+ * Accounts that can share a search, per participation mode, reply policy (plain posts vs. verified
+ * publishers with self-threads), and engagement filter (filtered hot-signal vs. full-fidelity), in a
+ * stable order (by source id) and packed into queries under the length limit. Separating these
+ * policies avoids nested OR filter clauses, keeps official (`T1`/`T1_5`) and unfiltered-use accounts
+ * out of engagement filtering, and leaves room for `max_id` on delayed hot-signal shards.
  */
-export function planXShards(sources: Array<Pick<SourceRow, "id" | "kind" | "config" | "cursor" | "participation_mode">>): XShard[] {
-  const byMode = new Map<string, Array<{ id: string; handle: string; selfThread: boolean }>>();
+export function planXShards(sources: Array<Pick<SourceRow, "id" | "kind" | "config" | "cursor" | "participation_mode"> & { tier?: string | null; uses?: readonly string[]; interval_minutes?: number | null }>): XShard[] {
+  const byGroup = new Map<string, { mode: string; selfThread: boolean; minFaves: number; list: Array<{ id: string; handle: string }> }>();
   for (const s of sources) {
     const handle = shardHandle(s);
-    if (handle) byMode.set(s.participation_mode, [...(byMode.get(s.participation_mode) ?? []), { id: s.id, handle, selfThread: !!selfThreadHandle(s) }]);
+    if (!handle) continue;
+    const selfThread = !!selfThreadHandle(s);
+    const minFaves = signalFilteredX(s) ? HOT_SIGNAL_MIN_FAVES : 0;
+    // Partition 30-day dormant daily accounts (>= 1440m) out of active shards so active accounts never wake them early,
+    // except while an account still carries an unread xBacklog from its prior active shard (drain first, then isolate).
+    const hasBacklog = Array.isArray(s.cursor?.xBacklog) && s.cursor.xBacklog.length > 0;
+    const dormant = !hasBacklog && (s.interval_minutes ?? 0) >= 1440;
+    const groupKey = `${s.participation_mode}:${selfThread ? "1" : "0"}:${minFaves}:${dormant ? "1" : "0"}`;
+    const group = byGroup.get(groupKey) ?? { mode: s.participation_mode, selfThread, minFaves, list: [] };
+    group.list.push({ id: s.id, handle });
+    byGroup.set(groupKey, group);
   }
   const shards: XShard[] = [];
-  for (const [mode, list] of [...byMode].sort(([a], [b]) => a.localeCompare(b))) {
+  for (const [, { mode, selfThread, minFaves, list }] of [...byGroup].sort(([a], [b]) => a.localeCompare(b))) {
     list.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    const maxQuery = minFaves > 0 ? DELAYED_SHARD_QUERY_MAX : SHARD_QUERY_MAX;
     let current: typeof list = [];
     const close = () => {
       if (current.length) shards.push({ mode, sourceIds: current.map((c) => c.id), key: `${mode}:${sha256(current.map((c) => c.id).join(",")).slice(0, 12)}` });
       current = [];
     };
     for (const s of list) {
-      if (current.length >= SHARD_MAX_ACCOUNTS || shardQuery([...current, s].map((c) => c.handle), [...current, s].filter((c) => c.selfThread).map((c) => c.handle)).length > SHARD_QUERY_MAX) close();
+      if (current.length >= SHARD_MAX_ACCOUNTS || shardQuery([...current, s].map((c) => c.handle), selfThread, minFaves).length > maxQuery) close();
       current.push(s);
     }
     close();

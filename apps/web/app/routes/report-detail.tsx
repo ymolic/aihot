@@ -1,6 +1,7 @@
 import { data, useLoaderData } from "react-router";
 import type { Route } from "./+types/report-detail";
 import { isReportKey, REPORT_NAMES, REPORT_NAMES_EN, reportDateLabel, reportDateLabelEn, type ReportDetail, type ReportNavigationResponse } from "@aihot/contracts/reports";
+import { WAITING_ENGLISH_SECONDS } from "@aihot/contracts/english";
 import { SITE, subjectAfter, withSubject } from "@aihot/site";
 import { cachedPage, loadOr404, pagePathname } from "../lib/api.server";
 import { pageReuse } from "../lib/page-reuse";
@@ -8,7 +9,7 @@ import { breadcrumbLd, pageMeta, reportDescription, reportLd, reportTitle, title
 import { beijingDate } from "@aihot/contracts/time";
 import { ReportLayout } from "../features/report/ReportLayout";
 import { ReportPaper, reportOutline } from "../features/report/ReportPaper";
-import { KIND_PATH, archiveGroups, feedLink, kindFromPath } from "../features/report/format";
+import { KIND_PATH, archiveGroups, feedLink, kindFromPath, trimReportForLoader } from "../features/report/format";
 import type { Screen } from "../components/shell/screens";
 import { apiIn, L, localeOf, translator, useLocale } from "../lib/i18n";
 
@@ -22,12 +23,17 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const locale = localeOf(pagePathname(request));
   const key = params.key ?? "";
   if (!isReportKey(kind, key)) throw data({ message: "not_found" }, { status: 404 });
+  const upstream = new Headers();
   const [report, { items: index }] = await Promise.all([
-    loadOr404<ReportDetail>(apiIn(`/reports/${kind}/${key}`, locale), { signal: request.signal }),
+    loadOr404<ReportDetail>(apiIn(`/reports/${kind}/${key}`, locale), { responseHeaders: upstream, signal: request.signal }),
     loadOr404<ReportNavigationResponse>(apiIn(`/reports/${kind}/navigation/${key}`, locale), { signal: request.signal }),
   ]);
   const title = reportTitle(report, locale);
-  return cachedPage(titleCacheSeconds(3600, locale, title), { report, title, index, today: beijingDate(Date.now()) });
+  const generatedMs = Date.parse(report.generatedAt ?? "");
+  const sharedSeconds = Number.isFinite(generatedMs) && Date.now() - generatedMs >= 24 * 3600_000 ? 86_400 : 3600;
+  const waitingEn = report.enIndexable === false;
+  const ttl = waitingEn ? Math.min(sharedSeconds, WAITING_ENGLISH_SECONDS) : titleCacheSeconds(sharedSeconds, locale, title);
+  return cachedPage(ttl, { report: trimReportForLoader(report), title, index, today: beijingDate(Date.now()) }, upstream);
 }
 
 export function meta({ loaderData, location }: Route.MetaArgs) {
@@ -42,8 +48,12 @@ export function meta({ loaderData, location }: Route.MetaArgs) {
     title: loaderData.title,
     description,
     path,
+    markdown: `/api/v1/agent/${r.kind}/${r.key}`,
+    markdownEn: `/api/v1/agent/${r.kind}/${r.key}?lang=en`,
     image: `/og/reports/${r.kind}/${r.key}.png`,
     type: "article",
+    noindex: locale === "en" && r.enIndexable === false,
+    enIndexable: r.enIndexable,
     jsonLd: [
       reportLd(r, path, description, locale),
       breadcrumbLd([

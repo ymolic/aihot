@@ -12,6 +12,7 @@ import { installModules, serverModules } from "@aihot/backend/modules";
 import { MODELS } from "@aihot/backend/providers/llm";
 import { assertAccepted, paidRequest } from "@aihot/backend/providers/receipts";
 import { READER_WORDING } from "@aihot/industry/wording";
+import { ALERTS } from "@aihot/site";
 import { resolveDelivery } from "@aihot/backend/notify/deliver";
 import { runsOverview } from "@aihot/backend/admin/runs";
 
@@ -120,6 +121,7 @@ test("many sources failing within the hour is announced while the rest still col
     assert.equal(outage?.level, "today");
     assert.equal(outage?.owner, "only");
     assert.match(outage!.title, /^SocialData 出故障/);
+    assert.equal(outage!.since?.getTime(), resumed, "provider outage duration counts only the provider's own failures, not an older unrelated timeout");
     const followUps = async (at: number) => (await collectFindings(at)).filter(f => f.level === "later").map(f => f.key);
     const duringOutage = await followUps(resumed + 60_000);
     assert.ok(!duringOutage.includes(`sources.failing.${covered}`), "the provider outage already covers this source");
@@ -447,10 +449,12 @@ test("the ops digest does not describe unknown paid work as harmless or already 
 
 // The request and alert layers must agree: TPM quota errors are temporary, spending
 // refusals need attention, and an unrelated input error mentioning "balance" is not an outage.
-test("provider alerts use the same 429 spending classification as paid requests", async () => {
+test("provider alerts distinguish account refusals from throttling and input errors", async () => {
   const cases: [string, number, unknown, boolean][] = [
     ["zhipu", 429, { error: { code: "1113", message: "account unavailable" } }, true],
     ["dashscope", 429, { error: { code: "insufficient_quota", message: "You exceeded your current quota, please check your plan and billing details." } }, false],
+    ["dashscope", 403, { code: "Arrearage" }, true],
+    ["dashscope", 401, { code: "InvalidApiKey" }, true],
     ["dashscope", 429, { code: "BudgetLimitExceeded", message: "budget reached" }, true],
     ["llm", 429, { error: { message: "x".repeat(900), code: "credit_balance_exhausted" } }, true],
     ["mimo", 400, { error: { message: "invalid balance parameter" } }, false],
@@ -458,16 +462,116 @@ test("provider alerts use the same 429 spending classification as paid requests"
   for (const [service, status, body, expected] of cases) {
     const purpose = `alert-429-${tag()}`;
     try {
+      let calls = 0;
       await assert.rejects(paidRequest({ service, purpose, identity: purpose }, async () => {
+        calls++;
         assertAccepted(service, status, JSON.stringify(body));
         return { response: null };
       }));
+      assert.equal(calls, 1);
       const finding = (await collectFindings()).find(f => f.key === `provider.refused.${service}`);
       assert.equal(!!finding, expected, `${service}: ${JSON.stringify(body)}`);
       if (finding) assert.equal(finding.owner, true, "only the owner can pay or fix the account");
     } finally {
       await sql`DELETE FROM receipts WHERE purpose=${purpose}`;
     }
+  }
+});
+
+test("DashScope rechecks a model denial before alerting, and reuses a successful retry", async () => {
+  const model = "qwen3.7-flash";
+  const key = `provider.refused.dashscope:${model}`;
+  const finding = async () => (await collectFindings()).find(f => f.key === key);
+  const request = { service: "dashscope", model, purpose: `access-retry-${tag()}`, identity: tag() };
+  const denied = () => assertAccepted("dashscope", 403, '{"error":{"code":"AccessDenied.Unpurchased"}}');
+  try {
+    let calls = 0;
+    const recover = async () => {
+      if (++calls === 1) denied();
+      assert.equal(await finding(), undefined, "no notice while retrying");
+      return { response: { ok: true } };
+    };
+    const result = await paidRequest(request, recover);
+    assert.equal((await paidRequest(request, recover)).reused, true);
+    assert.equal(calls, 2);
+    const attempts = await sql`SELECT status FROM receipt_attempts WHERE receipt_id=${result.receiptId} ORDER BY attempt`;
+    assert.deepEqual(attempts.map(a => a.status), ["failed", "received"]);
+    assert.equal(await finding(), undefined);
+
+    let refused = 0;
+    await assert.rejects(paidRequest({ ...request, identity: tag() }, async () => {
+      if (++refused > 1) assert.equal(await finding(), undefined, "no notice before the final answer");
+      denied();
+      return { response: null };
+    }), /AccessDenied.Unpurchased/);
+    assert.equal(refused, 3);
+    const alert = await finding();
+    assert.equal(alert?.owner, true);
+    assert.match(alert!.heals!, /重试/);
+    const now = Date.now();
+    assert.ok((await checkAlerts(now)).sent.includes(key));
+    // An account refusal comes in later, but another denial finishes before the next scan.
+    await assert.rejects(paidRequest({ ...request, identity: tag() }, async () => {
+      assertAccepted("dashscope", 403, '{"code":"Arrearage"}');
+      return { response: null };
+    }));
+    await sql`UPDATE receipt_attempts SET started_at=now() + interval '1 second'
+      WHERE receipt_id IN (SELECT id FROM receipts WHERE purpose=${request.purpose} AND attempts=3)`;
+    assert.match((await finding())!.action!, /余额/);
+    assert.ok((await checkAlerts(now + 60_000)).sent.includes(key), "debt must not wait for the daily reminder");
+    assert.ok(!(await checkAlerts(now + 120_000)).sent.includes(key));
+  } finally {
+    await sql`DELETE FROM receipts WHERE purpose=${request.purpose}`;
+    await sql`UPDATE settings SET value=value-${key}::text WHERE key='alerts.state'`;
+  }
+});
+
+test("a retry interrupted by the caller deadline resurfaces unless the same model answers", async () => {
+  const model = "qwen3.7-flash";
+  const key = `provider.refused.dashscope:${model}`;
+  const deadline = new AbortController();
+  const request = { service: "dashscope", model, purpose: `deadline-${tag()}`, identity: tag(), deadline: deadline.signal };
+  try {
+    await assert.rejects(paidRequest(request, async () => {
+      deadline.abort();
+      assertAccepted("dashscope", 403, '{"code":"AccessDenied.Unpurchased"}');
+      return { response: null };
+    }), { name: "AbortError" });
+    const [attempt] = await sql`SELECT error FROM receipt_attempts WHERE receipt_id IN (SELECT id FROM receipts WHERE purpose=${request.purpose})`;
+    assert.doesNotMatch(attempt!.error, /(?:^| )HTTP 403/, "the previous worker must not alert during a rollout");
+    const finding = async (now: number) => (await collectFindings(now)).find(f => f.key === key);
+    assert.equal(await finding(Date.now()), undefined);
+    const later = Date.now() + 120_000;
+    assert.ok((await checkAlerts(later)).sent.includes(key));
+    assert.match((await finding(later))!.heals!, /中断/);
+    const [saved] = await sql`SELECT error FROM receipt_attempts WHERE receipt_id IN (SELECT id FROM receipts WHERE purpose=${request.purpose})`;
+    assert.match(saved!.error, / HTTP 403:/, "the announced denial survives rollback to the previous worker");
+    await paidRequest({ ...request, deadline: undefined }, async () => ({ response: { ok: true } }));
+    assert.equal(await finding(later), undefined);
+    assert.ok((await checkAlerts(later + 60_000)).sent.includes(`${key}:recovered`));
+  } finally {
+    await sql`DELETE FROM receipts WHERE purpose=${request.purpose}`;
+  }
+});
+
+test("a server failure on retry does not establish restored model access", async () => {
+  const request = { service: "dashscope", model: "qwen3.7-flash", purpose: `partial-retry-${tag()}`, identity: tag() };
+  const key = `provider.refused.dashscope:${request.model}`;
+  let calls = 0;
+  try {
+    await assert.rejects(paidRequest(request, async () => {
+      if (++calls === 1) assertAccepted("dashscope", 403, '{"code":"AccessDenied.Unpurchased"}');
+      assertAccepted("dashscope", 503, "down");
+      return { response: null };
+    }), /503/);
+    assert.equal(calls, 2);
+    const later = Date.now() + 120_000;
+    assert.ok((await checkAlerts(later)).sent.includes(key));
+    assert.ok((await checkAlerts(later + 3600_000)).open.includes(key));
+    await paidRequest(request, async () => ({ response: { ok: true } }));
+    assert.ok((await checkAlerts(later + 3600_000)).sent.includes(`${key}:recovered`));
+  } finally {
+    await sql`DELETE FROM receipts WHERE purpose=${request.purpose}`;
   }
 });
 
@@ -594,5 +698,36 @@ test("a refusal first seen after switching models survives the first-hour window
     if (beforeFeedback===undefined) delete process.env.FEEDBACK_MODEL; else process.env.FEEDBACK_MODEL=beforeFeedback;
     invalidateModelCache();
     await sql`DELETE FROM receipts WHERE id=${r!.id}`;
+  }
+});
+
+test("content.collect accepts a healthy editorial source heartbeat without recent fetch_runs rows", async () => {
+  process.env.COLLECT_ENABLED = "true";
+  const now = Date.now();
+  const quietMin = Math.min(Number(process.env.ALERT_QUIET_MINUTES || ALERTS.quietMinutes), 1440);
+  const quietFetchMin = Math.min(Math.max(ALERTS.quietWhileFetchingMinutes, quietMin), 1440);
+  const articleAgeMin = quietMin + Math.max(1, Math.min(30, Math.floor((quietFetchMin - quietMin) / 2)));
+  const articleAt = new Date(now - articleAgeMin * 60_000);
+  const oldRun = new Date(now - (quietMin + 60) * 60_000);
+  const heartbeatSource = `${SOURCE}-hb-${tag()}`;
+  try {
+    await sql`DELETE FROM fetch_runs`;
+    await sql`UPDATE articles SET discovered_at = ${articleAt}`;
+    await sql`UPDATE sources SET last_ok_at = ${oldRun} WHERE enabled = true`;
+    await sql`INSERT INTO sources (id, name, kind, health, last_ok_at, next_fetch_at)
+      VALUES (${heartbeatSource}, 'Heartbeat Source', 'rss', 'ok', ${new Date(now - 10 * 60_000)}, '2100-01-01')`;
+    await sql`INSERT INTO fetch_runs (source_id, started_at, finished_at, status)
+      VALUES (${heartbeatSource}, ${oldRun}, ${oldRun}, 'ok')`;
+
+    const healthy = (await collectFindings(now)).find((f) => f.key === "content.collect");
+    assert.equal(healthy, undefined, "recent sources.last_ok_at heartbeat must suppress false content.collect stall alerts");
+
+    // Once the heartbeat ages past quietMin too, content.collect must alert normally.
+    await sql`UPDATE sources SET last_ok_at = ${oldRun} WHERE id = ${heartbeatSource}`;
+    const stalled = (await collectFindings(now)).find((f) => f.key === "content.collect");
+    assert.equal(stalled?.key, "content.collect", "stale last_ok_at and stale fetch_runs must trigger content.collect");
+  } finally {
+    await sql`DELETE FROM sources WHERE id = ${heartbeatSource}`;
+    process.env.COLLECT_ENABLED = "false";
   }
 });

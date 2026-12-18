@@ -9,6 +9,7 @@ import { IconArrowRight, IconClose } from "../icons";
 import { Presence } from "../ui/Presence";
 import { KEYS } from "../../lib/local-state";
 import { readRaw, writeRaw } from "../../lib/browser-storage";
+import { isCrawlerUserAgent } from "../../lib/hydration";
 import { counterpart, useLocale } from "../../lib/i18n";
 
 /** Whether any of the browser's languages is Chinese, in any script or region. */
@@ -27,22 +28,32 @@ export function EnglishHint() {
   const { pathname, search, hash } = useLocation();
   const english = ENGLISH && locale === "zh" ? counterpart(pathname, "en") : null;
   const [open, setOpen] = useState(false);
-  useEffect(() => setOpen(!!english && !readsChinese() && readRaw(KEYS.englishHint) !== "1"), [english]);
+  useEffect(() => setOpen(!!english && !isCrawlerUserAgent() && !readsChinese() && readRaw(KEYS.englishHint) !== "1"), [english]);
   useEffect(() => {
     const close = () => setOpen(false);
     window.addEventListener(DISMISSED, close);
     return () => window.removeEventListener(DISMISSED, close);
   }, []);
+  // While the bar shows, the root says so, and app.css gives --english-hint-cover its height (pages keep clear of it).
+  const shown = open && !!english;
+  useEffect(() => {
+    if (!shown) return;
+    const root = document.documentElement;
+    root.dataset.englishHint = "";
+    return () => {
+      delete root.dataset.englishHint;
+    };
+  }, [shown]);
   if (!english) return null;
   const close = () => {
     dismissEnglishHint();
     setOpen(false);
   };
   return (
-    // Above the phone's tab bar; at the foot of the window on a desktop. Only the bar itself takes clicks.
-    <div lang="en" className="pointer-events-none fixed inset-x-0 bottom-[calc(62px+env(safe-area-inset-bottom))] z-30 flex justify-center px-4 lg:bottom-[max(24px,env(safe-area-inset-bottom))]">
+    // Above the phone's tab bar; at the foot of the window on a desktop (app.css). Only the bar itself takes clicks.
+    <div lang="en" className="pointer-events-none fixed inset-x-0 bottom-[var(--english-hint-bottom)] z-30 flex justify-center px-4">
       <Presence show={open} motion="float">
-      <div role="region" aria-label="English edition" className="pointer-events-auto flex h-11 items-center rounded-full border border-line bg-raised pl-4 pr-1 text-ui-label text-ink-2 shadow-[var(--shadow-pop)]">
+      <div role="region" aria-label="English edition" className="pointer-events-auto flex h-[var(--english-hint-h)] items-center rounded-full border border-line bg-raised pl-4 pr-1 text-ui-label text-ink-2 shadow-[var(--shadow-pop)]">
         <span>Prefer English?</span>
         <a href={`${english}${search}${hash}`} hrefLang="en" className="relative ml-1 flex h-9 items-center gap-1 rounded-full px-2.5 font-semibold text-accent-ink transition-colors before:absolute before:inset-x-0 before:-inset-y-1 before:content-[''] hover:bg-bg-sunk dark:text-accent">
           Read in English

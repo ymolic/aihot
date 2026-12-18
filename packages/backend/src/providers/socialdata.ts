@@ -1,9 +1,12 @@
 // SocialData (X search). Paid per request: every call goes through receipts and the budget.
+import { rejectConnectFailure } from "./llm.ts";
 import { setTimeout as sleep } from "node:timers/promises";
+import { sql, type Db } from "../db.ts";
 import { credential } from "../config.ts";
+import { jitteredDelay, KeyedCircuit } from "../lib/circuit.ts";
 import { guardedFetch } from "../lib/http-fetch.ts";
 import { shutdownSignal } from "../lib/shutdown.ts";
-import { assertAccepted, paidRequest, ProviderRejectedError, type CallOutcome, type ReceiptRequest, type ReceiptResult } from "./receipts.ts";
+import { assertAccepted, paidRequest, ProviderRejectedError, receiptState, type CallOutcome, type ReceiptRequest, type ReceiptResult } from "./receipts.ts";
 
 export interface SdUser {
   id_str?: string;
@@ -77,6 +80,37 @@ export function socialdataServerError(error: unknown): boolean {
 export const serverErrorRetryDelaysMs = [15_000, 30_000];
 
 /**
+ * Shared per-endpoint-group 5xx storm guard: SocialData search can enter prolonged HTTP 500 outages
+ * while tweet/article lookups keep returning 200. Tracking `search` and `lookup` independently prevents
+ * working lookups from masking a search outage (or vice versa). Once sustained consecutive 5xx failures
+ * in a group reach SOCIALDATA_STORM_THRESHOLD (two full failed calls in a row without any live non-5xx
+ * answer), concurrent callers in that group pace behind a bounded shared cooldown (15s..60s in production)
+ * and shed extra in-call retries (at most 1 retry instead of 2) until any live non-5xx response proves
+ * recovery. Cached receipt reuse never resets storm state, and timeouts are never retried.
+ */
+export const SOCIALDATA_STORM_THRESHOLD = 6;
+type StormBucket = "search" | "lookup";
+const stormCircuit = new KeyedCircuit({ mode: "consecutive", threshold: SOCIALDATA_STORM_THRESHOLD, cooldownMs: 0, maxEntries: 8 });
+
+function stormBucket(path: string): StormBucket {
+  return path.startsWith("/twitter/search") ? "search" : "lookup";
+}
+
+/** Resets shared SocialData 5xx storm backoff state (for tests). */
+export function resetSocialdataStormState(): void {
+  stormCircuit.reset();
+}
+
+interface ReadOptions<T> {
+  timeoutMs: number;
+  maxBytes: number;
+  missing?: Record<string, unknown>;
+  settle: (json: T) => CallOutcome;
+  /** Checked in the receipt transaction before each paid attempt, including after a 5xx wait. */
+  beforeRequest?: (tx: Db) => Promise<void>;
+}
+
+/**
  * One paid GET behind a receipt; `settle` turns the parsed answer into what the receipt keeps. A lookup
  * passes the usage of its 404 as `missing`: the post or article does not exist, an answer that costs
  * nothing. Any other status outside 2xx means SocialData did not take the request (assertAccepted); a
@@ -84,23 +118,51 @@ export const serverErrorRetryDelaysMs = [15_000, 30_000];
  * budget. A timeout is never asked again here: SocialData may have answered, and billed, it.
  */
 async function get<T>(path: string, request: Omit<ReceiptRequest, "service">,
-  read: { timeoutMs: number; maxBytes: number; missing?: Record<string, unknown>; settle: (json: T) => CallOutcome }): Promise<ReceiptResult> {
+  read: ReadOptions<T>): Promise<ReceiptResult> {
+  const bucket = stormBucket(path);
+  const fullRequest: ReceiptRequest = { service: "socialdata", ...request };
+  if (stormCircuit.remainingMs(bucket) > 0) {
+    const saved = await receiptState(fullRequest);
+    if (saved !== "received" && saved !== "completed") await stormCircuit.waitCooldown(bucket, shutdownSignal.signal);
+  }
   for (let tries = 0; ; tries++) {
     try {
-      return await getOnce(path, request, read);
+      const result = await getOnce(path, fullRequest, read);
+      if (!result.reused) stormCircuit.recordSuccess(bucket);
+      return result;
     } catch (error) {
-      const delay = serverErrorRetryDelaysMs[tries];
-      if (delay === undefined || !socialdataServerError(error)) throw error;
-      await sleep(delay, undefined, { signal: shutdownSignal.signal });
+      if (!socialdataServerError(error)) {
+        // A live 4xx response reached SocialData cleanly (not a 5xx outage); reset storm streak.
+        if (error instanceof ProviderRejectedError && (error.status ?? 0) >= 400 && (error.status ?? 0) < 500) {
+          stormCircuit.recordSuccess(bucket);
+        }
+        throw error;
+      }
+      const baseCooldown = serverErrorRetryDelaysMs[0] ?? 0;
+      const maxCooldown = Math.max(baseCooldown, (serverErrorRetryDelaysMs.at(-1) ?? baseCooldown) * 2);
+      const { open: inStorm } = stormCircuit.recordFailure(bucket, {
+        baseCooldownMs: baseCooldown,
+        maxCooldownMs: maxCooldown,
+        jitter: true,
+      });
+      // During an active multi-request 5xx storm, shed the second in-call retry to stop 3x amplification.
+      const maxRetries = inStorm ? Math.min(1, serverErrorRetryDelaysMs.length) : serverErrorRetryDelaysMs.length;
+      const delay = tries < maxRetries ? serverErrorRetryDelaysMs[tries] : undefined;
+      if (delay === undefined) throw error;
+      const waitMs = jitteredDelay(delay);
+      if (waitMs > 0) await sleep(waitMs, undefined, { signal: shutdownSignal.signal });
+      // Re-check any extended shared cooldown before sending the next retry.
+      await stormCircuit.waitCooldown(bucket, shutdownSignal.signal);
     }
   }
 }
 
-async function getOnce<T>(path: string, request: Omit<ReceiptRequest, "service">,
-  read: { timeoutMs: number; maxBytes: number; missing?: Record<string, unknown>; settle: (json: T) => CallOutcome }): Promise<ReceiptResult> {
+async function getOnce<T>(path: string, request: ReceiptRequest,
+  read: ReadOptions<T>): Promise<ReceiptResult> {
   const key = credential("collectors", "SOCIALDATA_API_KEY");
   if (!key) throw new Error("SOCIALDATA_API_KEY is not configured");
-  return paidRequest({ service: "socialdata", ...request }, async () => {
+  const { beforeRequest } = read;
+  return paidRequest(request, async () => {
     const res = await guardedFetch(`${apiBase()}${path}`, {
       headers: { authorization: `Bearer ${key}`, accept: "application/json" },
       timeoutMs: read.timeoutMs,
@@ -108,12 +170,20 @@ async function getOnce<T>(path: string, request: Omit<ReceiptRequest, "service">
       // Direct search worked while the proxy returned timeouts and upstream errors; the proxy
       // remains useful when the direct connection itself times out before a request is sent.
       route: "direct-first",
+      afterQueue: beforeRequest && (async () => {
+        try { await beforeRequest(sql); }
+        catch (error) {
+          if (error instanceof ProviderRejectedError) throw error;
+          throw new ProviderRejectedError(`Unsent lookup: ${String(error)}`, null, true);
+        }
+      }),
+      beforeSendError: rejectConnectFailure,
     });
     if (res.status === 404 && read.missing) return { response: null, usage: read.missing, cost: objectsCost(0) };
     const text = res.text();
     assertAccepted("socialdata", res.status, text);
     return read.settle(JSON.parse(text) as T);
-  });
+  }, beforeRequest);
 }
 
 /** Lookups of one post or article. */
@@ -228,9 +298,9 @@ export function privateAccountRefusal(error: unknown): boolean {
  * One tweet by id (context for replies and quotes, or who wrote it now). Paid; the receipt makes retries
  * free. A `window` asks again in each window instead of reusing the first answer.
  */
-export async function getTweet(id: string, opts: { purpose: string; subject: string; window?: string }): Promise<SdTweet | null> {
+export async function getTweet(id: string, opts: { purpose: string; subject: string; window?: string; beforeRequest?: (tx: Db) => Promise<void> }): Promise<SdTweet | null> {
   const receipt = await get<SdTweet>(`/twitter/tweets/${encodeURIComponent(id)}`,
     { purpose: opts.purpose, subject: opts.subject, identity: opts.window ? { tweet: id, window: opts.window } : { tweet: id }, requestSummary: { tweet: id } },
-    { ...LOOKUP, missing: { tweets: 0 }, settle: (json) => ({ response: json, usage: { tweets: 1 }, cost: objectsCost(1) }) });
+    { ...LOOKUP, beforeRequest: opts.beforeRequest, missing: { tweets: 0 }, settle: (json) => ({ response: json, usage: { tweets: 1 }, cost: objectsCost(1) }) });
   return (receipt.response as SdTweet | null) ?? null;
 }

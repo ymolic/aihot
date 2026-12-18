@@ -5,7 +5,13 @@
 // in English, as lang=en gives them); the modules' tools answer in Chinese only.
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
+import {
+  classifyInboundRequest,
+  createMcpHandler,
+  isJsonContentType,
+  McpServer,
+  SUPPORTED_PROTOCOL_VERSIONS,
+} from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { DEPLOYMENT, POLICY, SITE } from "@aihot/site";
 import { ENGLISH } from "@aihot/contracts/english";
@@ -15,7 +21,9 @@ import { PUBLIC_INTERFACE_VERSION } from "@aihot/contracts/http-policy";
 import { MCP_TOOL_NAMES as T, mcpToolName } from "@aihot/contracts/mcp";
 import { PUBLIC_API_CATEGORY_KEYS } from "@aihot/contracts/taxonomy";
 import { config } from "@aihot/backend/config";
-import { cachedByKey } from "@aihot/backend/lib/cache";
+import { shouldEvictPath } from "@aihot/contracts/http-cache";
+import { cached, type Cached } from "@aihot/backend/lib/cache";
+import { registerLocalCacheInvalidator } from "@aihot/backend/lib/cache-notify";
 import { logError } from "@aihot/backend/lib/log-error";
 import { AGENT_ITEM_LIMIT, dailyAnswer, hotAnswer, latestAnswer, periodAnswer, searchAnswer, searchItems, storyAnswer } from "@aihot/backend/publication/agent";
 import { SELECTION } from "@aihot/industry/selection";
@@ -129,14 +137,28 @@ const MONTHLY_INPUT = input({
   month: z.string().regex(/^\d{4}-\d{2}$/).optional().describe("Optional real month in YYYY-MM such as 2026-09. Omit for the latest monthly report."),
 });
 
-// Agents repeat the same calls. Answers are kept 30 s, within the minute the v1 HTTP answers are
-// shared for; a failed read is not kept.
-const answers = cachedByKey(
-  ({ key }: { key: string; load: () => Promise<unknown> }) => key,
-  ({ load }) => load(),
-  { freshMs: 30_000, maxStaleMs: 30_000, maxKeys: 500 },
-);
-const recent = <T>(key: string, load: () => Promise<T>) => answers({ key, load }) as Promise<T>;
+type Answer = ReturnType<typeof ok> | ReturnType<typeof fail>;
+type LoadAnswer = () => Promise<Answer>;
+const answers = new Map<string, { scopePath: string; cache: Cached<Answer, LoadAnswer> }>();
+registerLocalCacheInvalidator((scope) => {
+  if (!scope || scope === "all") return answers.clear();
+  for (const [key, entry] of answers) {
+    if (shouldEvictPath(entry.scopePath, scope)) answers.delete(key);
+  }
+});
+
+async function recent(key: string, scopePath: string, load: LoadAnswer, dated = false): Promise<Answer> {
+  let entry = answers.get(key);
+  if (!entry) {
+    const ttl = dated ? 300_000 : 30_000;
+    entry = { scopePath, cache: cached((read: LoadAnswer) => read(), { freshMs: ttl, maxStaleMs: ttl }) };
+    if (answers.size >= 500) answers.delete(answers.keys().next().value!);
+    answers.set(key, entry);
+  }
+  const answer = await entry.cache.get(load);
+  if ("isError" in answer && answers.get(key) === entry) answers.delete(key);
+  return answer;
+}
 
 /** The server and every tool, with the site's usage instructions. */
 export function buildMcpServer(): McpServer {
@@ -163,8 +185,10 @@ function registerTools(server: McpServer) {
     safe(T.latest, async (args) => {
       const lang = langOf(args);
       const query = { mode: args.mode, window: args.window, by: "timeline", category: args.category ?? null, q: null, limit: args.limit, cursor: null } as const;
-      const res = await both(await recent(`items:${JSON.stringify(query)}`, () => v1Items(query)), english.v1Items, lang);
-      return ok(latestAnswer(res.text, { window: args.window, mode: args.mode, category: args.category ?? null, limit: args.limit }, lang), { schemaVersion: 1, query: res.json.query, items: res.json.items });
+      return recent(`items:${lang}:${JSON.stringify(query)}`, "/api/v1/items", async () => {
+        const res = await both(await v1Items(query), english.v1Items, lang);
+        return ok(latestAnswer(res.text, { window: args.window, mode: args.mode, category: args.category ?? null, limit: args.limit }, lang), { schemaVersion: 1, query: res.json.query, items: res.json.items });
+      });
     }),
   );
 
@@ -180,9 +204,11 @@ function registerTools(server: McpServer) {
       const q = args.q.trim();
       if (q.includes("\0")) return fail("invalid_request", lang === "en" ? "The search terms contain an unsupported character." : "搜索词包含不支持的特殊字符。");
       if ([...q].length < 2) return fail("invalid_request", lang === "en" ? "Search terms need 2 to 200 characters." : "搜索词需要 2 到 200 个字符。");
-      const found = await searchItems(q, args.window, args.category ?? null, args.limit, (query) => recent(`items:${JSON.stringify(query)}`, () => v1Items(query)));
-      const res = await both(found.res, english.v1Items, lang);
-      return ok(searchAnswer({ ...found, res: res.text }, { q, window: args.window, category: args.category ?? null }, lang), { schemaVersion: 1, query: res.json.query, items: res.json.items });
+      return recent(`search:${JSON.stringify([lang, q, args.window, args.category, args.limit])}`, "/api/v1/items", async () => {
+        const found = await searchItems(q, args.window, args.category ?? null, args.limit);
+        const res = await both(found.res, english.v1Items, lang);
+        return ok(searchAnswer({ ...found, res: res.text }, { q, window: args.window, category: args.category ?? null }, lang), { schemaVersion: 1, query: res.json.query, items: res.json.items });
+      });
     }),
   );
 
@@ -195,9 +221,11 @@ function registerTools(server: McpServer) {
     },
     safe(T.hot, async (args) => {
       const lang = langOf(args);
-      const all = await both(await recent("hot", () => v1HotTopics()), english.v1Hot, lang);
-      const items = all.json.items.slice(0, args.limit);
-      return ok(hotAnswer(all.text, args.limit, "mcp", lang), { schemaVersion: 1, count: items.length, items });
+      return recent(`hot:${lang}:${args.limit}`, "/api/v1/hot-topics", async () => {
+        const all = await both(await v1HotTopics(), english.v1Hot, lang);
+        const items = all.json.items.slice(0, args.limit);
+        return ok(hotAnswer(all.text, args.limit, "mcp", lang), { schemaVersion: 1, count: items.length, items });
+      });
     }),
   );
 
@@ -210,12 +238,15 @@ function registerTools(server: McpServer) {
     },
     safe(T.story, async (args) => {
       const lang = langOf(args);
-      const found = await resolveStory(args.public_id.trim());
-      const read = found.kind !== "not_found" ? await v1Story(found.storyId) : null;
-      if (!read) return fail("not_found", lang === "en" ? `No such public story; only use a public_id ${T.hot} returned.` : `没有这个公开事件；只使用 ${T.hot} 返回的 public_id。`);
-      const body = await both(read, english.v1StoryAnswer, lang);
-      const story = { ...body.json.story, reports: body.json.story.reports.slice(0, args.report_limit) };
-      return ok(storyAnswer(body.text.story, args.report_limit, "mcp", lang), { schemaVersion: 1, story });
+      const publicId = args.public_id.trim();
+      return recent(`story:${lang}:${publicId}:${args.report_limit}`, `/api/v1/stories/${publicId}`, async () => {
+        const found = await resolveStory(publicId);
+        const read = found.kind !== "not_found" ? await v1Story(found.storyId) : null;
+        if (!read) return fail("not_found", lang === "en" ? `No such public story; only use a public_id ${T.hot} returned.` : `没有这个公开事件；只使用 ${T.hot} 返回的 public_id。`);
+        const body = await both(read, english.v1StoryAnswer, lang);
+        const story = { ...body.json.story, reports: body.json.story.reports.slice(0, args.report_limit) };
+        return ok(storyAnswer(body.text.story, args.report_limit, "mcp", lang), { schemaVersion: 1, story });
+      });
     }),
   );
 
@@ -230,10 +261,12 @@ function registerTools(server: McpServer) {
       const lang = langOf(args);
       const en = lang === "en";
       if (args.date && !isReportKey("daily", args.date)) return fail("invalid_request", en ? `${args.date} is not a real date.` : `${args.date} 不是有效日期。`);
-      const res = await recent(`daily:${args.date ?? "latest"}`, () => dailyWithNotes(args.date ?? "latest"));
-      if (!res) return fail("not_found", args.date ? (en ? `There is no daily for ${args.date}.` : `没有 ${args.date} 的日报。`) : (en ? "No daily has been published yet." : "还没有发布过日报。"));
-      const daily = await both(res, english.v1DailyWithNotes, lang);
-      return ok(dailyAnswer(daily.text.body.report, "mcp", daily.text.notes, daily.text.leadItemId, lang), daily.json.body);
+      return recent(`daily:${lang}:${args.date ?? "latest"}`, "/api/v1/dailies", async () => {
+        const res = await dailyWithNotes(args.date ?? "latest");
+        if (!res) return fail("not_found", args.date ? (en ? `There is no daily for ${args.date}.` : `没有 ${args.date} 的日报。`) : (en ? "No daily has been published yet." : "还没有发布过日报。"));
+        const daily = await both(res, english.v1DailyWithNotes, lang);
+        return ok(dailyAnswer(daily.text.body.report, "mcp", daily.text.notes, daily.text.leadItemId, lang), daily.json.body);
+      }, !!args.date);
     }),
   );
 
@@ -252,14 +285,17 @@ function registerTools(server: McpServer) {
         const name = REPORT_NAMES_EN[p.kind].toLowerCase();
         const key = p.key(args);
         if (key && !isReportKey(p.kind, key)) return fail("invalid_request", en ? `${key} is not ${p.formEn}.` : `${key} 不是${p.form}。`);
-        const read = await recent(`${p.kind}:${key ?? "latest"}`, () => v1Period(p.kind, key ?? "latest"));
-        if (!read) {
-          return fail("not_found", key
-            ? (en ? `There is no ${name} for ${key}; don't pass off another issue.` : `没有 ${key} 的${REPORT_NAMES[p.kind]}；不要换一期冒充。`)
-            : (en ? `No ${name} has been published yet.` : `还没有发布过${REPORT_NAMES[p.kind]}。`));
-        }
-        const body = await both(read, (by) => english.v1PeriodAnswer(p.kind, by), lang);
-        return ok(periodAnswer(body.text.report, p.kind, "mcp", lang), body.json);
+        const scopePath = p.kind === "weekly" ? "/api/v1/weeklies" : "/api/v1/monthlies";
+        return recent(`${p.kind}:${lang}:${key ?? "latest"}`, scopePath, async () => {
+          const read = await v1Period(p.kind, key ?? "latest");
+          if (!read) {
+            return fail("not_found", key
+              ? (en ? `There is no ${name} for ${key}; don't pass off another issue.` : `没有 ${key} 的${REPORT_NAMES[p.kind]}；不要换一期冒充。`)
+              : (en ? `No ${name} has been published yet.` : `还没有发布过${REPORT_NAMES[p.kind]}。`));
+          }
+          const body = await both(read, (by) => english.v1PeriodAnswer(p.kind, by), lang);
+          return ok(periodAnswer(body.text.report, p.kind, "mcp", lang), body.json);
+        }, !!key);
       }),
     );
   }
@@ -270,8 +306,10 @@ function registerTools(server: McpServer) {
       name,
       { description: ability.mcp.description, inputSchema: ability.mcp.input, annotations: ANNOTATIONS },
       safe(name, async (args: Record<string, unknown>) => {
-        const { text, structured } = await recent(`${name}:${JSON.stringify(args)}`, () => ability.mcp.run(args));
-        return ok(text, structured);
+        return recent(`${name}:${JSON.stringify(args)}`, `/api/v1/agent${ability.path}`, async () => {
+          const { text, structured } = await ability.mcp.run(args);
+          return ok(text, structured);
+        });
       }),
     );
   }
@@ -346,9 +384,242 @@ function respond(reply: FastifyReply, res: Response) {
   return reply.send(res.body);
 }
 
+const MODERN_PROTOCOL_VERSION = "2026-07-28";
+const LEGACY_PROTOCOL_VERSIONS = new Set<string>(SUPPORTED_PROTOCOL_VERSIONS);
+const MAX_IDLE_SERVERS = 8;
+
+interface McpStaticCache {
+  initByVersion: Map<string, string>;
+  toolsListLegacy: string;
+  toolsListModern: string;
+  discoverModern: string;
+}
+
+interface PooledServer {
+  mcp: McpServer;
+  disarm?: () => void;
+}
+
+interface McpRuntime {
+  abilities: readonly ReturnType<typeof abilities>[number][];
+  pools: { legacy: PooledServer[]; modern: PooledServer[] };
+  staticReady: McpStaticCache | null;
+  staticPromise: Promise<McpStaticCache> | null;
+}
+
+let activeRuntime: McpRuntime | null = null;
+const requestDisarm = new WeakMap<Request, () => void>();
+
+function sameAbilities(a: readonly unknown[], b: readonly unknown[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function currentRuntime(): McpRuntime {
+  const current = abilities();
+  if (activeRuntime && sameAbilities(activeRuntime.abilities, current)) return activeRuntime;
+  activeRuntime = { abilities: current, pools: { legacy: [], modern: [] }, staticReady: null, staticPromise: null };
+  return activeRuntime;
+}
+
+function acquireMcpServer(era: "legacy" | "modern", request?: Request): McpServer {
+  const runtime = currentRuntime();
+  const pool = runtime.pools[era];
+  const disarm = request ? requestDisarm.get(request) : undefined;
+  while (pool.length > 0) {
+    const idle = pool.pop()!;
+    if (idle.mcp.server.transport === undefined) {
+      idle.disarm = disarm;
+      return idle.mcp;
+    }
+  }
+  const entry: PooledServer = { mcp: buildMcpServer(), disarm };
+  // Disarm the finished request's abort controller BEFORE returning the instance to the idle pool:
+  // the SDK's legacy fallback attaches a once-listener to request.signal without removing it, so any
+  // delayed response-close abort on request A must never fire after request B borrows the instance.
+  entry.mcp.server.onclose = () => {
+    const release = entry.disarm;
+    entry.disarm = undefined;
+    release?.();
+    if (activeRuntime !== runtime || entry.mcp.server.transport !== undefined) return;
+    if (pool.length < MAX_IDLE_SERVERS) pool.push(entry);
+  };
+  return entry.mcp;
+}
+
+async function parseSdkResponseResult(res: Response): Promise<Record<string, unknown>> {
+  const text = await res.text();
+  const raw = res.headers.get("content-type")?.startsWith("text/event-stream")
+    ? text.split("\n").find((line) => line.startsWith("data: "))!.slice(6)
+    : text;
+  return (JSON.parse(raw) as { result: Record<string, unknown> }).result;
+}
+
+async function buildStaticCache(): Promise<McpStaticCache> {
+  const bootstrap = createMcpHandler(buildMcpServer, { legacy: "stateless", maxRequestBodySize: MAX_REQUEST_BODY_SIZE });
+  const endpoint = `${config.siteUrl}/api/mcp`;
+  const modernMeta = {
+    "io.modelcontextprotocol/protocolVersion": MODERN_PROTOCOL_VERSION,
+    "io.modelcontextprotocol/clientCapabilities": {},
+  };
+  const modernHeaders = (method: string) => ({
+    "content-type": "application/json",
+    accept: "application/json, text/event-stream",
+    "mcp-protocol-version": MODERN_PROTOCOL_VERSION,
+    "mcp-method": method,
+  });
+  const legacyHeaders = { "content-type": "application/json", accept: "application/json, text/event-stream" };
+  try {
+    const defaultLegacy = SUPPORTED_PROTOCOL_VERSIONS[0]!;
+    const [initRes, legacyToolsRes, modernToolsRes, discoverRes] = await Promise.all([
+      bootstrap.fetch(new Request(endpoint, {
+        method: "POST",
+        headers: legacyHeaders,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: defaultLegacy, capabilities: {}, clientInfo: { name: "static-cache", version: "1.0.0" } },
+        }),
+      })),
+      bootstrap.fetch(new Request(endpoint, {
+        method: "POST",
+        headers: legacyHeaders,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+      })),
+      bootstrap.fetch(new Request(endpoint, {
+        method: "POST",
+        headers: modernHeaders("tools/list"),
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list", params: { _meta: modernMeta } }),
+      })),
+      bootstrap.fetch(new Request(endpoint, {
+        method: "POST",
+        headers: modernHeaders("server/discover"),
+        body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "server/discover", params: { _meta: modernMeta } }),
+      })),
+    ]);
+    const [initResult, legacyTools, modernTools, discoverResult] = await Promise.all([
+      parseSdkResponseResult(initRes),
+      parseSdkResponseResult(legacyToolsRes),
+      parseSdkResponseResult(modernToolsRes),
+      parseSdkResponseResult(discoverRes),
+    ]);
+    const initByVersion = new Map<string, string>();
+    for (const version of SUPPORTED_PROTOCOL_VERSIONS) {
+      initByVersion.set(version, JSON.stringify({ ...initResult, protocolVersion: version }));
+    }
+    return {
+      initByVersion,
+      toolsListLegacy: JSON.stringify(legacyTools),
+      toolsListModern: JSON.stringify(modernTools),
+      discoverModern: JSON.stringify(discoverResult),
+    };
+  } finally {
+    await bootstrap.close();
+  }
+}
+
+function getStaticCache(runtime: McpRuntime): Promise<McpStaticCache> {
+  if (runtime.staticReady) return Promise.resolve(runtime.staticReady);
+  if (!runtime.staticPromise) {
+    runtime.staticPromise = buildStaticCache().then((cache) => {
+      runtime.staticReady = cache;
+      return cache;
+    }, (error) => {
+      runtime.staticPromise = null;
+      throw error;
+    });
+  }
+  return runtime.staticPromise;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function headerValue(raw: string | string[] | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  return Array.isArray(raw) ? raw.join(", ") : raw;
+}
+
+function hasOnlyMetaParams(params: Record<string, unknown> | undefined): boolean {
+  if (!params) return true;
+  for (const key of Object.keys(params)) if (key !== "_meta") return false;
+  return true;
+}
+
+/** Fast path for stateless initialize, tools/list and server/discover using pre-encoded JSON responses. */
+async function tryStaticMcpResponse(req: FastifyRequest, reply: FastifyReply): Promise<FastifyReply | null> {
+  if (req.method !== "POST" || !isJsonContentType(headerValue(req.headers["content-type"]) ?? null)) {
+    return null;
+  }
+  if (!isPlainObject(req.body)) return null;
+  const { id, method, params } = req.body;
+  if ((typeof id !== "string" && typeof id !== "number") || (method !== "initialize" && method !== "tools/list" && method !== "server/discover")) {
+    return null;
+  }
+  const standardHeaders = {
+    protocolVersionHeader: headerValue(req.headers["mcp-protocol-version"]),
+    mcpMethodHeader: headerValue(req.headers["mcp-method"]),
+    mcpNameHeader: headerValue(req.headers["mcp-name"]),
+  };
+  // Delegate era classification and full _meta / header validation directly to the SDK so
+  // malformed envelopes, invalid clientInfo/logLevel, or modern headers on initialize always fall through to SDK errors.
+  const outcome = classifyInboundRequest({ httpMethod: "POST", ...standardHeaders, body: req.body });
+  if (outcome.kind === "reject") return null;
+
+  const paramsObj = params === undefined ? undefined : isPlainObject(params) ? params : null;
+  if (paramsObj === null) return null;
+
+  let resultJson: string | null = null;
+  const cache = await getStaticCache(currentRuntime());
+
+  if (outcome.kind === "modern") {
+    if (outcome.messageKind !== "request" || outcome.classification.revision !== MODERN_PROTOCOL_VERSION) return null;
+    // Required SEP-2243 standard headers for modern requests (tools/list and server/discover carry no Mcp-Name).
+    if (
+      standardHeaders.protocolVersionHeader?.trim() !== MODERN_PROTOCOL_VERSION
+      || standardHeaders.mcpMethodHeader?.trim() !== method
+      || standardHeaders.mcpNameHeader !== undefined
+    ) return null;
+    if (!hasOnlyMetaParams(paramsObj)) return null;
+    if (method === "tools/list") resultJson = cache.toolsListModern;
+    else if (method === "server/discover") resultJson = cache.discoverModern;
+  } else {
+    const accept = headerValue(req.headers.accept) ?? "";
+    if (!accept.includes("application/json") || !accept.includes("text/event-stream")) return null;
+    if (method === "initialize" && outcome.reason === "initialize") {
+      if (
+        !paramsObj
+        || typeof paramsObj.protocolVersion !== "string"
+        || !isPlainObject(paramsObj.capabilities)
+        || !isPlainObject(paramsObj.clientInfo)
+        || typeof paramsObj.clientInfo.name !== "string"
+        || typeof paramsObj.clientInfo.version !== "string"
+      ) return null;
+      const negotiated = LEGACY_PROTOCOL_VERSIONS.has(paramsObj.protocolVersion)
+        ? paramsObj.protocolVersion
+        : SUPPORTED_PROTOCOL_VERSIONS[0]!;
+      resultJson = cache.initByVersion.get(negotiated) ?? null;
+    } else if (method === "tools/list" && outcome.reason === "no-claim") {
+      if (standardHeaders.protocolVersionHeader !== undefined && !LEGACY_PROTOCOL_VERSIONS.has(standardHeaders.protocolVersionHeader)) return null;
+      if (!hasOnlyMetaParams(paramsObj)) return null;
+      resultJson = cache.toolsListLegacy;
+    }
+  }
+
+  if (resultJson === null) return null;
+  return reply
+    .code(200)
+    .header("Content-Type", "application/json")
+    .header("Cache-Control", "no-store")
+    .send(`{"jsonrpc":"2.0","id":${JSON.stringify(id)},"result":${resultJson}}`);
+}
+
 export function registerMcp(app: FastifyInstance) {
   const allowed = allowedHosts();
-  const handler = createMcpHandler(buildMcpServer, { legacy: "stateless", maxRequestBodySize: MAX_REQUEST_BODY_SIZE });
+  const handler = createMcpHandler(({ era, requestInfo }) => acquireMcpServer(era, requestInfo), { legacy: "stateless", maxRequestBodySize: MAX_REQUEST_BODY_SIZE });
 
   const serve = async (req: FastifyRequest, reply: FastifyReply) => {
     reply.header("Cache-Control", "no-store");
@@ -372,21 +643,36 @@ export function registerMcp(app: FastifyInstance) {
       const id = typeof message.id === "string" || typeof message.id === "number" ? message.id : null;
       return reply.code(404).type("application/json").send({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });
     }
+    const fast = await tryStaticMcpResponse(req, reply);
+    if (fast !== null) return fast;
 
     const headers = new Headers();
     for (const [k, v] of Object.entries(req.headers)) {
       if (v === undefined || k === "content-length" || k === "host") continue;
       headers.set(k, Array.isArray(v) ? v.join(", ") : String(v));
     }
-    const body = req.method === "POST" ? (typeof req.body === "string" ? req.body : JSON.stringify(req.body ?? null)) : undefined;
-    // A client that goes away ends the exchange in the SDK too.
+    const body = req.method === "POST" && typeof req.body === "string" ? req.body : undefined;
+    // A client that disconnects before the response completes ends the exchange in the SDK too;
+    // normal response completion (writableEnded) and pool return disarm the controller first.
     const gone = new AbortController();
-    reply.raw.once("close", () => gone.abort());
+    let disarmed = false;
+    const onRawClose = () => {
+      if (!disarmed && !reply.raw.writableEnded) gone.abort();
+    };
+    const disarm = () => {
+      disarmed = true;
+      reply.raw.off("close", onRawClose);
+    };
+    reply.raw.once("close", onRawClose);
     const request = new Request(`${config.siteUrl}${(req.raw.url ?? "/api/mcp")}`, { method: req.method, headers, body, signal: gone.signal });
-    const parsed = req.method === "POST" && typeof req.body === "object" ? { parsedBody: req.body } : undefined;
+    requestDisarm.set(request, disarm);
+    const parsed = req.method === "POST" && body === undefined ? { parsedBody: req.body ?? null } : undefined;
     try {
-      return respond(reply, await requestLog.run(req.log, () => handler.fetch(request, parsed)));
+      const res = await requestLog.run(req.log, () => handler.fetch(request, parsed));
+      if (!res.body || !res.headers.get("content-type")?.startsWith("text/event-stream")) disarm();
+      return respond(reply, res);
     } catch (error) {
+      disarm();
       req.log.error({ err: error }, "mcp error");
       return reply.code(500).type("application/json").send({ jsonrpc: "2.0", error: { code: -32603, message: "Internal error" }, id: null });
     }

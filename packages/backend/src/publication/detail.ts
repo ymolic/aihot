@@ -5,16 +5,18 @@ import { bodyToMarkdown } from "../content/markdown.ts";
 import { withCover, type Cover } from "../content/cover.ts";
 import { sql } from "../db.ts";
 import { isChineseText, stripTagMarkup } from "../lib/text.ts";
-import { proxyBodyImages } from "../media/imgproxy.ts";
+import { filterCover, proxyBodyImages, stripBodyImages } from "../media/imgproxy.ts";
 import { textToHtml } from "../content/sanitize.ts";
 import { xArticleBody } from "../content/posts.ts";
 import { exportTranslation, isChineseBody, ITEM_COLUMNS, ITEM_FROM, seatHolders, showsPost, storyIndexableCondition, thinPageCondition, toItemSummary, xView, type ItemRow } from "./items.ts";
 import { evidenceCondition, listedCondition } from "./scope.ts";
 import { itemUrl, siteUrl } from "./links.ts";
-import { hasItemPage, publicSourceName } from "./rules.ts";
-import { tagTopics, topicLinks, topicMembership } from "./topics.ts";
+import { hasItemPage, isConfirmedWithdrawnItem, publicSourceName } from "./rules.ts";
+import { matchTopicSlugs, tagTopics, topicLinks } from "./topics.ts";
 import { firstDaily } from "./reports.ts";
+import { loadStoryFollowups } from "./followups.ts";
 import { mentionsIn } from "./mentions.ts";
+import { leadRowOf } from "./timeline.ts";
 
 interface DetailRow extends ItemRow {
   published_day: string | null;
@@ -32,10 +34,13 @@ interface DetailRow extends ItemRow {
   story_indexable: boolean;
   /** Manually marked for indexing by an editor. */
   seo_manual: boolean;
+  analysis_id: number | null;
+  has_withdrawn_override: boolean;
 }
 
 export type DetailResult =
   | { kind: "found"; item: SiteItemDetail; row: DetailRow }
+  | { kind: "gone" }
   | { kind: "not_found" };
 
 /** Adds stable ids to h2–h4 and returns the outline. */
@@ -52,17 +57,38 @@ function withOutline(html: string): { html: string; outline: OutlineEntry[] } {
   return { html: out, outline };
 }
 
-async function loadRow(id: string, now = new Date()): Promise<DetailRow | null> {
-  const [row] = await sql<DetailRow[]>`
+async function loadRow(id: string, now: Date, includeContext: boolean) {
+  type Row = Omit<DetailRow, "topics"> & { related: StoryRef[] | null; item_group: SiteItemDetail["group"] };
+  const [row] = await sql<Row[]>`
     SELECT ${ITEM_COLUMNS},
       CASE WHEN p.published_at = a.published_at AND length(a.publication_time) = 10 THEN a.publication_time END AS published_day,
       CASE WHEN p.body_mode = 'full' THEN a.x_article->>'html' END AS x_article_html,
       a.body_html, a.body_text, a.body_status, a.cover, tr.body_html AS tr_html, tr.complete AS tr_complete,
-      ${topicMembership()} AS topics, ${thinPageCondition()} AS thin,
-      ${storyIndexableCondition(now)} AS story_indexable, (p.seo_indexed_at IS NOT NULL) AS seo_manual
+      ${includeContext ? sql`CASE WHEN p.visibility NOT IN ('summary-only', 'withdrawn') THEN (
+        SELECT jsonb_agg(ref ORDER BY ref."publicId") FROM (
+          SELECT DISTINCT st.public_id::text AS "publicId", st.title
+          FROM fact_articles fa JOIN facts f ON f.id = fa.fact_id JOIN stories st ON st.id = f.story_id
+          WHERE fa.article_id = p.article_id AND fa.role <> 'mention' AND st.merged_into IS NULL
+          ORDER BY "publicId" LIMIT 6
+        ) ref
+      ) END AS related, CASE WHEN p.visibility NOT IN ('summary-only', 'withdrawn') THEN (
+        SELECT jsonb_build_object('factId', f.public_id, 'reportCount', members.reports, 'additionalSourceCount', members.sources - 1)
+        FROM facts f CROSS JOIN LATERAL (
+          SELECT count(*) AS reports, count(DISTINCT p.source_id) AS sources
+          FROM fact_articles fa JOIN publications p ON p.article_id = fa.article_id
+          WHERE fa.fact_id = f.id AND ${evidenceCondition()} AND ${listedCondition(now)}
+        ) members WHERE f.id = p.fact_id AND members.reports > 0
+      ) END AS item_group` : sql`NULL AS related, NULL AS item_group`},
+      ${thinPageCondition()} AS thin,
+      ${storyIndexableCondition(now)} AS story_indexable, (p.seo_indexed_at IS NOT NULL) AS seo_manual,
+      p.analysis_id,
+      EXISTS (SELECT 1 FROM editorial_overrides o WHERE o.article_id = p.article_id AND o.visibility = 'withdrawn') AS has_withdrawn_override
     ${ITEM_FROM}
     WHERE p.article_id = ${id}`;
-  return row ?? null;
+  if (!row) return null;
+  const { related, item_group, ...fields } = row;
+  const topics = includeContext ? matchTopicSlugs({ title: row.title, originalTitle: row.original_title, tags: row.tags }) : [];
+  return { row: { ...fields, topics }, group: item_group, related: related ?? [] };
 }
 
 /**
@@ -93,9 +119,27 @@ function readingBody(
  * lists leave out (low relevance, merged duplicates, no Chinese summary yet) keep a noindex page;
  * withdrawn and hot_signal items are a 404.
  */
-export async function loadItemDetail(id: string, language: "zh" | "original" = "zh", now = new Date()): Promise<DetailResult> {
-  const row = await loadRow(id, now);
-  if (!row || !hasItemPage({ visibility: row.visibility, sourceMode: row.source_mode })) return { kind: "not_found" };
+/**
+ * An article's page. When it leads its row on home, its group and developments are that row's, so the
+ * page and the row say the same; any other article shows the reports of its own fact. A given `now`
+ * reads afresh.
+ */
+export async function loadItemDetail(id: string, language: "zh" | "original" = "zh", now?: Date): Promise<DetailResult> {
+  const at = now ?? new Date();
+  const detail = await loadRow(id, at, true);
+  if (!detail) return { kind: "not_found" };
+  const { row, group, related } = detail;
+  if (!hasItemPage({ visibility: row.visibility, sourceMode: row.source_mode })) {
+    return isConfirmedWithdrawnItem({
+      visibility: row.visibility,
+      sourceMode: row.source_mode,
+      analysisId: row.analysis_id,
+      hasWithdrawnOverride: row.has_withdrawn_override,
+      title: row.title,
+    })
+      ? { kind: "gone" }
+      : { kind: "not_found" };
+  }
 
   const summary = { ...toItemSummary(row), publishedDay: row.published_day };
   if (row.visibility === "summary-only") {
@@ -120,18 +164,13 @@ export async function loadItemDetail(id: string, language: "zh" | "original" = "
       googleNoindex: false,
       markdownAvailable: false,
       group: null,
+      followups: null,
       hasTranslation: false,
       bodyLanguage: "original",
       mentions: await mentionsIn([summary.summary]),
     };
     return { kind: "found", item, row };
   }
-
-  const related = await sql<StoryRef[]>`
-    SELECT DISTINCT st.public_id::text AS "publicId", st.title
-    FROM fact_articles fa JOIN facts f ON f.id = fa.fact_id JOIN stories st ON st.id = f.story_id
-    WHERE fa.article_id = ${id} AND fa.role <> 'mention' AND st.merged_into IS NULL
-    ORDER BY "publicId" LIMIT 6`;
 
   let x: SiteItemDetail["x"] = null;
   let reading: Pick<SiteItemDetail, "body" | "outline" | "hasTranslation" | "bodyLanguage"> = { body: null, outline: [], hasTranslation: false, bodyLanguage: "original" };
@@ -143,7 +182,7 @@ export async function loadItemDetail(id: string, language: "zh" | "original" = "
       const html = xArticleBody(String(row.x_post?.text ?? ""), row.x_article_html);
       const chinese = isChineseText(row.x_article?.text ?? "", row.language);
       const zh = chinese ? { html, kind: "original" as const } : row.tr_html ? { html: row.tr_html, kind: "translation" as const } : null;
-      reading = readingBody(language, zh, chinese ? null : html, chinese ? true : row.tr_complete ?? false, (shown) => withOutline(proxyBodyImages(shown)));
+      reading = readingBody(language, zh, chinese ? null : html, chinese ? true : row.tr_complete ?? false, (shown) => withOutline(proxyBodyImages(stripBodyImages(shown, row.stripped_images))));
     } else {
       const text = post?.text ?? String(row.x_post?.text ?? row.body_text ?? "");
       // A post's text is sent as written: its headings make the outline, without anchors. One written in
@@ -168,28 +207,21 @@ export async function loadItemDetail(id: string, language: "zh" | "original" = "
   } else if (row.body_mode === "full" && row.body_html) {
     const chinese = isChineseBody(row);
     const zh = chinese ? { html: row.body_html, kind: "original" as const } : row.tr_html ? { html: row.tr_html, kind: "translation" as const } : null;
+    const cover = filterCover(row.cover, row.stripped_images);
     reading = readingBody(language, zh, chinese ? null : row.body_html, chinese ? true : row.tr_complete ?? false,
-      (html) => withOutline(proxyBodyImages(withCover(html, row.cover, row.body_html))));
+      (html) => withOutline(proxyBodyImages(stripBodyImages(withCover(html, cover, row.body_html), row.stripped_images))));
   }
 
-  let group: SiteItemDetail["group"] = null;
-  if (row.fact_id) {
-    const [g] = await sql<{ public_id: string; reports: number; sources: number }[]>`
-      SELECT f.public_id, count(p.article_id) AS reports, count(DISTINCT p.source_id) AS sources
-      FROM facts f JOIN fact_articles fa ON fa.fact_id = f.id JOIN publications p ON p.article_id = fa.article_id
-      WHERE f.id = ${row.fact_id} AND ${evidenceCondition()} AND ${listedCondition(now)}
-      GROUP BY f.public_id`;
-    if (g) {
-      group = {
-        factId: g.public_id,
-        reportCount: Number(g.reports),
-        additionalSourceCount: Math.max(0, Number(g.sources) - 1),
-      };
-    }
-  }
-
-  // The reason goes with the seat; a report yielding it points to the one holding it.
-  const sameEvent = (await seatHolders([row], now)).get(row.id) ?? null;
+  const [holders, daily, mentions, lead] = await Promise.all([
+    seatHolders([row], at), firstDaily(id), mentionsIn([summary.summary]),
+    row.selected && row.fact_id !== null ? leadRowOf(row.id, Number(row.fact_id), now) : null,
+  ]);
+  const effectiveGroup = lead?.group ?? group;
+  const exclude = lead?.developments?.length && effectiveGroup
+    ? [effectiveGroup.factId, ...(effectiveGroup.alsoFactIds ?? [])]
+    : [];
+  const followups = summary.story ? await loadStoryFollowups(summary.story.publicId, now, exclude) : null;
+  const sameEvent = holders.get(row.id) ?? null;
   const item: SiteItemDetail = {
     ...summary,
     story: summary.story ? { ...summary.story, indexable: row.story_indexable } : null,
@@ -202,14 +234,16 @@ export async function loadItemDetail(id: string, language: "zh" | "original" = "
     relatedStories: related,
     topics: topicLinks(row.topics),
     tagTopics: tagTopics(summary.tags),
-    daily: await firstDaily(id),
+    daily,
     indexable: row.indexable,
     googleNoindex: row.indexable && (row.thin || (!row.seo_manual && row.story_indexable)),
     markdownAvailable: markdownAvailable(row),
-    group,
+    group: effectiveGroup,
+    ...(lead?.developments ? { developments: lead.developments } : {}),
+    followups,
     hasTranslation: reading.hasTranslation,
     bodyLanguage: reading.bodyLanguage,
-    mentions: await mentionsIn([summary.summary]),
+    mentions,
   };
   return { kind: "found", item, row };
 }
@@ -226,7 +260,7 @@ export function markdownAvailable(row: {
 }
 
 export async function exportMarkdown(id: string): Promise<{ filename: string; body: string } | null> {
-  const row = await loadRow(id);
+  const row = (await loadRow(id, new Date(), false))?.row;
   if (!row || !markdownAvailable(row)) return null;
   const lines: string[] = [];
   lines.push(`# ${row.title}`, "");
@@ -244,8 +278,8 @@ export async function exportMarkdown(id: string): Promise<{ filename: string; bo
       // As an article's body is exported: a complete translation first, then the article as its page reads it.
       const written = { language: row.language, body_text: row.x_article?.text ?? "" };
       const translation = exportTranslation({ ...written, tr_html: row.tr_html, tr_complete: row.tr_complete });
-      if (translation) lines.push("## 正文 · 中文译文", "", bodyToMarkdown(translation, row.url), "");
-      lines.push(isChineseBody(written) ? "## 正文" : "## 正文 · 原文", "", bodyToMarkdown(xArticleBody(String(row.x_post.text ?? ""), row.x_article_html), row.url), "");
+      if (translation) lines.push("## 正文 · 中文译文", "", bodyToMarkdown(stripBodyImages(translation, row.stripped_images), row.url), "");
+      lines.push(isChineseBody(written) ? "## 正文" : "## 正文 · 原文", "", bodyToMarkdown(stripBodyImages(xArticleBody(String(row.x_post.text ?? ""), row.x_article_html), row.stripped_images), row.url), "");
     } else if (post?.text) lines.push("## 正文", "", post.text, "");
     if (post?.translation) lines.push("## 中文译文", "", post.translation, "");
     for (const media of post?.media ?? []) {
@@ -257,8 +291,9 @@ export async function exportMarkdown(id: string): Promise<{ filename: string; bo
     if (q?.text && q.translation) lines.push("### 引用中文译文", "", ...q.translation.split("\n").map((l) => `> ${l}`), "");
   } else if (row.body_mode === "full" && row.body_html) {
     const translation = exportTranslation(row);
-    if (translation) lines.push("## 正文 · 中文译文", "", bodyToMarkdown(withCover(translation, row.cover, row.body_html), row.url), "");
-    lines.push(isChineseBody(row) ? "## 正文" : "## 正文 · 原文", "", bodyToMarkdown(withCover(row.body_html, row.cover, row.body_html), row.url), "");
+    const cover = filterCover(row.cover, row.stripped_images);
+    if (translation) lines.push("## 正文 · 中文译文", "", bodyToMarkdown(stripBodyImages(withCover(translation, cover, row.body_html), row.stripped_images), row.url), "");
+    lines.push(isChineseBody(row) ? "## 正文" : "## 正文 · 原文", "", bodyToMarkdown(stripBodyImages(withCover(row.body_html, cover, row.body_html), row.stripped_images), row.url), "");
   }
   return { filename: `${SITE.mcpPrefix}-${row.id}.md`, body: lines.join("\n").replace(/\n{3,}/g, "\n\n") };
 }

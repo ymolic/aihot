@@ -27,6 +27,7 @@ afterEach(async () => {
   config.baiduPushToken = null;
   installModules([]);
   await sql`DELETE FROM settings WHERE key = 'baidu-push.state'`;
+  await sql`DELETE FROM discovery_push_state WHERE key = 'baidu-push.state'`;
 });
 
 // 10:00, 11:00 and the next day 10:00 in Beijing.
@@ -203,4 +204,40 @@ test('the report goes first, then pages that answer lasting searches, then stori
   assert.ok(at(`/story/${olderStory}`) < at('/items/baidu-newer'));
   assert.ok(at('/items/baidu-newer') < at('/items/baidu-older'));
   assert.ok(at('/items/baidu-older') < at('/about-new'), 'any other page last');
+});
+
+test('root hub routes (/daily, /leaderboard, /free-tokens, /codex-reset, /topics) keep top priority without trailing slash', async () => {
+  const { requests } = baidu(100);
+  let dynamic: string[] = [];
+  pages(() => dynamic);
+  await submitBaiduPush(DAY1);
+  // Simulate newly discovered hub pages alongside an item and a generic page.
+  await sql`UPDATE discovery_push_state SET value = jsonb_set(value, '{known}', (
+    SELECT jsonb_agg(v) FROM jsonb_array_elements_text(value->'known') v WHERE v NOT IN ('/daily', '/topics')
+  )) WHERE key = 'baidu-push.state'`;
+  dynamic = ['/about-misc', '/items/baidu-hub-item', '/codex-reset', '/free-tokens', '/leaderboard'];
+  await submitBaiduPush(DAY1_LATER);
+  const sent = requests.flat().map(url => new URL(url).pathname);
+  const at = (path: string) => sent.indexOf(path);
+  assert.ok(at('/daily') >= 0 && at('/daily') < at('/leaderboard'), '/daily ranks ahead of /leaderboard');
+  for (const hub of ['/leaderboard', '/free-tokens', '/codex-reset']) {
+    assert.ok(at(hub) > at('/daily') && at(hub) < at('/topics'), `${hub} ranks ahead of /topics and items`);
+  }
+  assert.ok(at('/topics') < at('/items/baidu-hub-item'), '/topics ranks ahead of single items');
+  assert.ok(at('/items/baidu-hub-item') < at('/about-misc'), 'single items rank ahead of fallback pages');
+});
+
+test('legacy Baidu state supplies the inventory and quota until the next acknowledged push', async () => {
+  let paths = ['/p/legacy'];
+  pages(() => paths);
+  const { requests } = baidu(5);
+  await submitBaiduPush(DAY1_LATER);
+  await sql`WITH moved AS (DELETE FROM discovery_push_state WHERE key = 'baidu-push.state' RETURNING key, value)
+    INSERT INTO settings (key, value) SELECT key, value || '{"day":"2026-10-09","remain":2}' FROM moved`;
+  paths = [...paths, '/p/fresh-a', '/p/fresh-b'];
+  assert.equal((await submitBaiduPush(DAY1_LATER)).status, 'sent');
+  assert.deepEqual(requests, [[`${config.siteUrl}/p/fresh-a`, `${config.siteUrl}/p/fresh-b`]]);
+  assert.equal((await sql`SELECT 1 FROM settings WHERE key='baidu-push.state'`).length, 0);
+  await sql`INSERT INTO settings (key, value) VALUES ('baidu-push.state', '{"known":[],"day":"","remain":null}')`;
+  assert.equal((await submitBaiduPush(DAY1_LATER)).status, 'empty', 'the new copy takes precedence');
 });

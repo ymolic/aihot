@@ -46,6 +46,26 @@ const DROP_WHOLE = [
   "annotation", "annotation-xml", "mglyph",
 ];
 
+/**
+ * The files a srcset names, with their widths or densities (1 when unstated), without data: placeholders. An
+ * entry ends at a comma after its descriptor or before a space, so an address holding commas (a CDN's
+ * w_400,h_300) stays whole.
+ */
+export function srcsetCandidates(srcset: string | undefined): Array<{ url: string; size: number }> {
+  return (srcset ?? "").split(/(?<=\s\d+(?:\.\d+)?[wx])\s*,|,\s+/).flatMap((entry) => {
+    const [url = "", descriptor = ""] = entry.trim().split(/\s+/);
+    return url && !/^data:/i.test(url) ? [{ url, size: Number.parseFloat(descriptor) || 1 }] : [];
+  });
+}
+
+/**
+ * The largest file a srcset names. A page that swaps its pictures in by script names the real files only in
+ * data-srcset, its src a small blurred placeholder (blog.google: 200px wide under a 2200px picture).
+ */
+export function widestCandidate(srcset: string | undefined): string {
+  return srcsetCandidates(srcset).reduce<{ url: string; size: number } | null>((best, c) => (!best || c.size > best.size ? c : best), null)?.url ?? "";
+}
+
 export function sanitizeBody(html: string, baseUrl?: string): string {
   const cleaned = sanitizeHtml(dropNonBodyMarkup(html), {
     allowedTags: ALLOWED_TAGS,
@@ -77,7 +97,7 @@ export function sanitizeBody(html: string, baseUrl?: string): string {
         attribs: { ...attribs, ...(attribs.href ? { href: resolveUrl(attribs.href, baseUrl) } : {}) },
       }),
       img: (tagName, attribs) => {
-        const src = unwrapProxyUrl(attribs["data-src"] || attribs["data-original"] || attribs.src || "");
+        const src = unwrapProxyUrl(attribs["data-src"] || attribs["data-original"] || widestCandidate(attribs["data-srcset"]) || attribs.src || "");
         return { tagName, attribs: { ...attribs, src: resolveUrl(src, baseUrl) } };
       },
       // Preserve configured media URLs; custom lazy attributes only fill missing values.
@@ -100,6 +120,7 @@ export function sanitizeBody(html: string, baseUrl?: string): string {
   return normalizeBlocks(cleaned);
 }
 
+let lastNormalized: WeakRef<{ html: string; $: cheerio.CheerioAPI }> | undefined;
 const BLOCK_TAGS = new Set(["p", "h2", "h3", "h4", "h5", "ul", "ol", "li", "blockquote", "pre", "table", "figure", "hr", "dl", "picture", "video"]);
 
 /**
@@ -122,6 +143,16 @@ export function normalizeBlocks(html: string): string {
   $("a p").each((_, el) => {
     if (!$(el).text().trim()) $(el).replaceWith($(el).contents());
   });
+  const roots = $.root().contents().toArray();
+  if (roots.every(n => n.type === "comment" || (n.type === "text" && !n.data.trim())
+    || (n.type === "tag" && BLOCK_TAGS.has(n.name)))) {
+    // The body extractors call trimTrailingChrome(sanitizeBody(...)) synchronously. This tree
+    // already has exactly the serialized block boundaries. Never retain it past a GC cycle.
+    for (const n of roots) if (n.type !== "tag") $(n).remove();
+    const html = $.html();
+    lastNormalized = new WeakRef({ html, $ });
+    return html;
+  }
   const out: string[] = [];
   let run: string[] = [];
   let meaningful = false;
@@ -193,7 +224,9 @@ function isCjkCredit(text: string): boolean {
 }
 
 export function trimTrailingChrome(html: string): string {
-  const $ = cheerio.load(html, null, false);
+  const normalized = lastNormalized?.deref();
+  lastNormalized = undefined;
+  const $ = normalized?.html === html ? normalized.$ : cheerio.load(html, null, false);
   const blocks = $.root().children().toArray();
   let removed = false;
   // Empty blocks (a blank paragraph, a rule) do not stop the trim; they go only with a footer in front of them,
