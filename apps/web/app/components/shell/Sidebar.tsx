@@ -83,7 +83,7 @@ function Rail({ dot }: { dot: boolean }) {
               <span className={on ? "text-accent" : ""}>
                 <Icon size={20} />
               </span>
-              <span className="max-w-full truncate">{t(tab.label)}</span>
+              <span className="line-clamp-2 max-w-full text-center leading-[1.15] [overflow-wrap:anywhere]">{t(tab.label)}</span>
               {dot && tab.changelog && <span className="absolute right-2 top-2 size-1.5 rounded-full bg-hot" aria-label={t("有新的更新", "New updates")} />}
             </IntentLink>
           );
@@ -147,14 +147,15 @@ export function Sidebar({ changelogVersion }: { changelogVersion: string | null 
             )}
             <MoreMenu anchor={() => footRef.current} />
           </div>
-          {/* Centred under the buttons; the full width keeps the longer public-security number on one line. */}
-          <div className="-mx-1 flex flex-col items-center gap-1.5">
+          {/* Centred under the buttons; the full width keeps the longer public-security number on one line. A browser
+              whose minimum font size draws these larger breaks them over even lines instead. */}
+          <div className="-mx-1 flex flex-col items-center gap-1.5 text-center [overflow-wrap:anywhere] [text-wrap:balance]">
             {SITE.poweredBy && (
-              <a href={SITE.poweredBy.url} target="_blank" rel="noopener" className="whitespace-nowrap text-ui-micro-6 leading-[1.3] text-ink-4 hover:text-ink-3">
+              <a href={SITE.poweredBy.url} target="_blank" rel="noopener" className="text-ui-micro-6 leading-[1.3] text-ink-4 hover:text-ink-3">
                 {t(<>由 {SITE.poweredBy.name} 驱动</>, <>Powered by {SITE.poweredBy.name}</>)}
               </a>
             )}
-            <Filings className="whitespace-nowrap text-ui-micro-6 leading-[1.3] text-ink-4 hover:text-ink-3" badgeSize={10} />
+            <Filings className="text-ui-micro-6 leading-[1.3] text-ink-4 hover:text-ink-3" badgeSize={10} />
           </div>
         </div>
       </aside>

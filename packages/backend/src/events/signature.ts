@@ -12,7 +12,6 @@ export interface SignatureInput {
   bodyHead?: string | null;
   url?: string | null;
   sourceId?: string | null;
-  sourceName?: string | null;
   firstParty?: boolean;
   scope?: string | null;
   subjects?: readonly string[] | null;
@@ -429,8 +428,10 @@ export function extractSignature(item: SignatureInput, pack: IndustryGroupingPac
   const ffPair = `${item.factFrame?.subject ?? ""} ${item.factFrame?.object ?? ""}`.trim();
   const primarySubjects = extractPrimarySubjects(item, titleNoUrl, pack);
 
+  // What the report says, never who posts it: an employee's account name states their team ("Anthropic，Claude Code"),
+  // and reading it as the post's subject set every report of a launch apart from the one that employee posted.
   const surfaces = new Set<string>();
-  const surfaceText = `${titleNoUrl} ${objStr} ${item.sourceName ?? ""}`;
+  const surfaceText = `${titleNoUrl} ${objStr}`;
   for (const rawRe of pack.hostSurfaces) {
     const flags = rawRe.flags.includes("g") ? rawRe.flags : `${rawRe.flags}g`;
     const re = new RegExp(rawRe.source, flags);
@@ -644,6 +645,26 @@ function normSubjectTag(tag: string): string {
   return (tag.startsWith("raw:") ? tag.slice(4) : tag).replace(/[-_\s]+/g, "");
 }
 
+/** The country that qualifies an institution's name, in either language: what stands before the shared part ("英国", "日本政府", "uk"). */
+const SUBJECT_COUNTRIES = [
+  /^(?:英国|英國|(?:uk|unitedkingdom|british|britain)$)/, /^(?:美国|美國|(?:us|usa|unitedstates|american?)$)/, /^(?:日本|(?:japan|japanese)$)/,
+  /^(?:韩国|韓國|南韩|南韓|(?:korea|korean|southkorea|southkorean|republicofkorea)$)/, /^(?:中国|中國|(?:china|chinese)$)/, /^(?:加拿大|(?:canada|canadian)$)/,
+  /^(?:新加坡|singapore$)/, /^(?:法国|法國|(?:france|french)$)/, /^(?:德国|德國|(?:germany|german)$)/, /^(?:印度(?!尼)|(?:india|indian)$)/,
+  /^(?:澳大利亚|澳大利亞|澳洲|(?:australia|australian)$)/, /^(?:肯尼亚|肯亞|kenya$)/, /^(?:欧盟|歐盟|欧洲|歐洲|(?:eu|european|europeanunion)$)/,
+];
+
+/** Whether `to` holds a distinctive (>= 8 letters) part of `from`, unless what stands before it names another country in each. */
+function sharesInstitution(from: string, to: string): boolean {
+  return (from.match(/[a-z]{8,}/g) ?? []).some((stem) => {
+    if (!to.includes(stem)) return false;
+    const [a, b] = [from, to].map((name) => {
+      const qualifier = name.slice(0, name.indexOf(stem)).replace(/^the|governments?$/g, "");
+      return SUBJECT_COUNTRIES.findIndex((country) => country.test(qualifier));
+    });
+    return a === -1 || b === -1 || a === b;
+  });
+}
+
 function subjectsCompatible(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
   if (setsIntersect(a, b)) return true;
   for (const x of a) {
@@ -656,8 +677,8 @@ function subjectsCompatible(a: ReadonlySet<string>, b: ReadonlySet<string>): boo
       const [short, long] = nx.length <= ny.length ? [nx, ny] : [ny, nx];
       if (short.length >= 6 && long.startsWith(short)) return true;
       // Bilingual alias sharing a distinctive >= 8-char ASCII institution/org stem (e.g. "英国aisecurityinstitute" vs "ukaisecurityinstitute").
-      const stems = short.match(/[a-z]{8,}/g);
-      if (stems && stems.some((stem) => long.includes(stem))) return true;
+      // Either side may hold the other's stem, so arrival order does not matter; two countries' institutes of one name stay apart.
+      if (sharesInstitution(nx, ny) || sharesInstitution(ny, nx)) return true;
     }
   }
   return false;

@@ -2,8 +2,8 @@
 // Every article reaches the queues through queueProcessing, which records when it was queued. A failed
 // step records when to try again, and the sweep (content.sweep) is the timer that queues it then; it
 // also queues articles whose job was never created or has waited half an hour. A provider outage makes
-// an article wait and retry with backoff; only a permanent refusal or exhausted retries end in
-// "failed", which the admin re-queues in bulk.
+// an article wait and retry with backoff; only a permanent refusal, exhausted retries or a report with
+// nothing to judge on end in "failed", which the admin re-queues in bulk.
 import type { PgBoss } from "pg-boss";
 import { ENGLISH } from "@aihot/contracts/english";
 import { sql, type Db } from "../db.ts";
@@ -11,7 +11,7 @@ import { extractArticleBody, pageFetchable } from "../content/extract.ts";
 import { analyzeArticle } from "../editorial/analyze.ts";
 import { translateEnglishDemand } from "../editorial/english.ts";
 import { ANALYSIS_PURPOSES } from "../editorial/models.ts";
-import { isHistorical } from "../content/materials.ts";
+import { isHistorical, NOTHING_TO_JUDGE } from "../content/materials.ts";
 import { publishArticle } from "../publication/publish.ts";
 import { BudgetExceededError, failedReceiptId, failureKind } from "../providers/receipts.ts";
 import { editorialPolicy } from "../modules.ts";
@@ -233,8 +233,27 @@ export async function registerContentJobs(boss: PgBoss) {
 }
 
 /**
+ * Graceful degradation onto the excerpt needs an excerpt: with no body, no excerpt and no post there
+ * is nothing left to judge the article on, and completing it "unconfirmed" would strand it analyzed
+ * but unjudged with no path back (an analysis of nothing commits no model call). Such an extraction
+ * ends the article as a failure a requeue can retry once the page is fetchable again. Only an editorial
+ * source's article is judged: discussion posts and those a module reads are recorded and grouped without.
+ * A fetch that broke, rather than a page without a body, keeps its own error.
+ */
+async function failIfNothingToJudge(articleId: string, revision: number, error = NOTHING_TO_JUDGE): Promise<boolean> {
+  const [row] = await sql<{ failed: boolean }[]>`
+    UPDATE articles a SET processing_state = 'failed', processing_error = ${error},
+      processing_attempts = 0, processing_retry_at = NULL, processing_queued_at = NULL
+    FROM sources s WHERE s.id = a.source_id AND s.participation_mode = 'editorial'
+      AND a.id = ${articleId} AND a.revision = ${revision} AND a.body_status <> 'ok'
+      AND coalesce(a.body_text, '') = '' AND coalesce(a.excerpt, '') = '' AND a.x_post IS NULL
+    RETURNING true AS failed`;
+  return !!row?.failed;
+}
+
+/**
  * Body extraction before analysis. Failures are retried a few times; after that the article is judged
- * on the excerpt it has ("unconfirmed" body, never a wrong one).
+ * on the excerpt it has ("unconfirmed" body, never a wrong one) — or fails when there is no excerpt.
  */
 export async function registerExtractionJobs(boss: PgBoss) {
   await work(boss, QUEUES.extractBody, { localConcurrency: 4, pollingIntervalSeconds: 2 }, async ({ articleId }) => {
@@ -244,6 +263,8 @@ export async function registerExtractionJobs(boss: PgBoss) {
       const state = await extractArticleBody(articleId);
       // Extraction's failures do not count against the analysis that follows (a new revision starts over anyway).
       if (state !== "skipped") await sql`UPDATE articles SET processing_attempts = 0, processing_retry_at = NULL WHERE id = ${articleId} AND revision = ${input.revision}`;
+      // An unreadable page ("unconfirmed") degrades onto the excerpt — unless there is none to judge on.
+      if (state === "unconfirmed" && (await failIfNothingToJudge(articleId, input.revision))) return { state: "failed" };
       // A newer revision may still need a body after this task's result was discarded.
       await queueProcessing(articleId);
       return { state };
@@ -262,6 +283,7 @@ export async function registerExtractionJobs(boss: PgBoss) {
       if (a.processing_attempts < MAX_EXTRACT_FAILURES) return { state: "retrying" };
       await sql`UPDATE articles SET body_status = 'unconfirmed', processing_attempts = 0, processing_retry_at = NULL
         WHERE id = ${articleId} AND revision = ${input.revision} AND body_status = 'pending'`;
+      if (await failIfNothingToJudge(articleId, input.revision, `extract: ${message}`)) return { state: "failed" };
       await queueProcessing(articleId);
       return { state: "unconfirmed" };
     }

@@ -81,6 +81,9 @@ export const STALE_ON_DISCOVERY_MS = 48 * 3600 * 1000;
 export const FUTURE_TOLERANCE_MS = 3600 * 1000;
 // A scheduled post can be listed up to a day before the time its page states (fillScheduledPublications).
 export const SCHEDULED_AHEAD_MS = 24 * 3600 * 1000;
+/** A stored date claim that was too early to trust on discovery, but can be filled as a scheduled post. */
+export const scheduledPublicationClaim = sql`published_at_claim > discovered_at + ${FUTURE_TOLERANCE_MS / 1000} * interval '1 second'
+  AND published_at_claim <= discovered_at + ${SCHEDULED_AHEAD_MS / 1000} * interval '1 second'`;
 /** Days a hot_signal article retains its heavy raw/body/x_post payloads before retention compacts them. */
 export const HOT_SIGNAL_PAYLOAD_DAYS = 30;
 
@@ -139,8 +142,7 @@ export async function fillPublicationTime(db: Db, articleId: string, claimed: Da
  */
 export async function fillScheduledPublications(sourceId: string): Promise<string[]> {
   const due = await sql<{ id: string }[]>`SELECT id FROM articles WHERE source_id = ${sourceId} AND published_at IS NULL
-    AND published_at_claim > discovered_at + ${FUTURE_TOLERANCE_MS / 1000} * interval '1 second'
-    AND published_at_claim <= discovered_at + ${SCHEDULED_AHEAD_MS / 1000} * interval '1 second'
+    AND ${scheduledPublicationClaim}
     AND published_at_claim <= now() + ${FUTURE_TOLERANCE_MS / 1000} * interval '1 second'`;
   const filled: string[] = [];
   for (const { id } of due) {
@@ -167,6 +169,9 @@ export function isHistorical(a: { backfill: boolean; published_at: Date | null; 
 
 /** Not isHistorical, as a condition on the material row `a` of a query. */
 export const newsCondition = sql`(NOT a.backfill OR a.discovered_at - a.published_at <= make_interval(secs => ${STALE_ON_DISCOVERY_MS / 1000}))`;
+
+/** `processing_error` of a report whose page gave no body and that has no excerpt or post to be judged on (jobs/content.ts). */
+export const NOTHING_TO_JUDGE = "extract: no page body and no excerpt to judge on";
 
 /** No more of the material's text is coming: its body is in, or processing went past fetching one (row `a`). */
 export const textSettled = sql`(a.body_status <> 'pending' OR a.processing_state <> 'new')`;

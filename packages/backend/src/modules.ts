@@ -284,8 +284,8 @@ export interface ServerModule {
   providers?: Record<string, { name: string; where: string; stops: string }>;
   /** Cron schedules (the worker). */
   schedules?: Scheduled[];
-  /** What is wrong now, for the owner's alerts (operations/alerts.ts), after the engine's problems. */
-  alerts?: (now: number) => Promise<Finding[]>;
+  /** What is wrong now, for the owner's alerts (operations/alerts.ts), after the engine's problems. `open`: the keys still open. */
+  alerts?: (now: number, open?: ReadonlySet<string>) => Promise<Finding[]>;
   /** Its share of the daily retention run (operations/retention.ts): what it deleted or aggregated. */
   retention?: (now: Date) => Promise<Record<string, unknown>>;
   /** PostgreSQL tables owned by this module, classified for retention governance (tests/architecture.test.ts). */
@@ -332,8 +332,8 @@ export interface ServerModule {
    * articles of the sources that name one itself, so nothing is collected twice.
    */
   sourceUses?: Record<string, SourceUse>;
-  /** Lines of the Monday source-health report (operations/reports.ts), after the source counts. */
-  sourceHealth?: (now: number) => Promise<string[]>;
+  /** Its lines of the Monday message (operations/reports.ts): what changed this week, none when nothing did. */
+  weekly?: (now: number) => Promise<string[]>;
   /** Its pages that names in the site's own text link to, such as a model's page by the model's name (publication/mentions.ts). */
   mentions?: () => Promise<MentionTarget[]>;
   /** Job queues of its own (jobs/queue.ts). */
